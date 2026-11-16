@@ -562,6 +562,8 @@ export type ProjectNfr = {
   business_processes?: string[];
   data_entities?: string[];
   data_governance?: string[];
+  /** R5 (plano governance) — times candidatos p/ células de RACI (owner_team ∪ raci_teams). */
+  raci_teams?: string[];
   slo_availability_pct?: number | null;
   slo_latency_p99_ms?: number | null;
   critical_path_edge_ids?: string[];
@@ -809,6 +811,8 @@ export type KickoffItem = {
 
 export type AdrEntry = {
   id: string;
+  /** Slug estável do título (mesma regra do backend) — chave do upsert e dos links locais. */
+  key: string;
   title: string;
   status: "proposto" | "aceito";
   context: string;

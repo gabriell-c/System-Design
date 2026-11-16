@@ -174,6 +174,16 @@ export default function ContextPanel({ isFreeMode = false }: { isFreeMode?: bool
     { key: "lineage", label: "Lineage", icon: <GitBranch size={12} /> },
   ];
 
+  // R12 (plano governance) — chips de compliance renderizam a UNIÃO das
+  // opções fixas com qualquer valor do nfr fora da lista (ex.: BACEN/DRM
+  // dos templates): clicar num chip presente em nfr.remove; ausente → soma.
+  const shownCompliance = Array.from(
+    new Set([
+      ...COMPLIANCE_OPTIONS,
+      ...nfr.compliance.filter((c) => !(COMPLIANCE_OPTIONS as readonly string[]).includes(c)),
+    ]),
+  );
+
   return (
     <div className="space-y-5 px-4 py-4">
       {dialog}
@@ -288,10 +298,27 @@ export default function ContextPanel({ isFreeMode = false }: { isFreeMode?: bool
             />
           </label>
 
+          {/* R5 (plano governance) — times candidatos das células de RACI
+              (owner_team ∪ raci_teams); mesmo estilo do input acima. */}
+          <label className="block text-sm text-[var(--muted)]">
+            Equipes para RACI
+            <input
+              className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-1)] px-2.5 py-2 text-xs text-slate-100 focus:outline-none focus:ring-2 focus:ring-[var(--accent)] focus:border-[var(--accent)]/50"
+              value={(nfr.raci_teams ?? []).join(", ")}
+              onChange={(e) =>
+                setNfr({
+                  ...nfr,
+                  raci_teams: e.target.value.split(",").map((t) => t.trim()).filter(Boolean),
+                })
+              }
+              placeholder="ex.: payments, security, platform"
+            />
+          </label>
+
           <div>
             <p className="mb-1.5 text-sm text-[var(--muted)]">Compliance</p>
             <div className="flex flex-wrap gap-1.5">
-              {COMPLIANCE_OPTIONS.map((opt) => {
+              {shownCompliance.map((opt) => {
                 const on = nfr.compliance.includes(opt);
                 return (
                   <button

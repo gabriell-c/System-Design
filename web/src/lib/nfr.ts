@@ -50,6 +50,7 @@ export function emptyNfr(): ProjectNfr {
     business_processes: [],
     data_entities: [],
     data_governance: [],
+    raci_teams: [],
     slo_availability_pct: null,
     slo_latency_p99_ms: null,
     critical_path_edge_ids: [],
@@ -83,6 +84,8 @@ export function normalizeNfr(raw: unknown): ProjectNfr {
     data_governance: Array.isArray(o.data_governance)
       ? o.data_governance.filter((x) => typeof x === "string")
       : [],
+    // R5 (plano governance) — aditivo: mantém string[] (filter), vazio por padrão.
+    raci_teams: Array.isArray(o.raci_teams) ? o.raci_teams.filter((x) => typeof x === "string") : [],
     slo_availability_pct: typeof o.slo_availability_pct === "number" ? o.slo_availability_pct : null,
     slo_latency_p99_ms: typeof o.slo_latency_p99_ms === "number" ? o.slo_latency_p99_ms : null,
     critical_path_edge_ids: Array.isArray(o.critical_path_edge_ids)

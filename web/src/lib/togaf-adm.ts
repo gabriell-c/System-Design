@@ -181,22 +181,22 @@ export function togafSummary(nodes: Array<{ data: { kind: string } }>): {
 
   let recommendation = "";
   if (coverage.gaps.includes("fase_a")) {
-    recommendation += "Defina stakeholders e requisitos na Fase A. ";
+    recommendation += "Defina as partes interessadas e os requisitos na Fase A. ";
   }
   if (coverage.gaps.includes("fase_b")) {
     recommendation += "Modelo de negócio precisa de mais nós. ";
   }
   if (coverage.gaps.includes("fase_c")) {
-    recommendation += "Arquitetura de sistemas/subdados incompleta. ";
+    recommendation += "Arquitetura de sistemas/dados incompleta. ";
   }
   if (coverage.gaps.includes("fase_d")) {
-    recommendation += "Add infraestrutura/zone nodes. ";
+    recommendation += "Adicione nós de infraestrutura/zonas. ";
   }
   if (coverage.gaps.includes("fase_e")) {
-    recommendation += "Considere roadmap de migração. ";
+    recommendation += "Considere um plano de migração. ";
   }
   if (recommendation === "") {
-    recommendation = "Cobertura TOGAF OK para escopo atual.";
+    recommendation = "Cobertura TOGAF completa para o escopo atual.";
   }
 
   return { phases, coverage, recommendation };

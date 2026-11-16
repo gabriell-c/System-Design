@@ -1,14 +1,31 @@
 "use client";
 
 import { useMemo } from "react";
+import { Compass } from "lucide-react";
 import { useGraphStore } from "@/lib/graph-store";
 import { togafSummary } from "@/lib/togaf-adm";
 import type { TogafPhase } from "@/lib/togaf-adm";
+import PanelEmpty from "@/components/ui/PanelEmpty";
 
 export default function TogafPanel() {
   const nodes = useGraphStore((s) => s.nodes);
 
   const summary = useMemo(() => togafSummary(nodes.map((n) => ({ data: n.data }))), [nodes]);
+
+  // R11 (plano governance) — canvas vazio: sem cobertura para medir.
+  // (Antes o painel mostrava 0% em vermelho + 10 gaps alarmistas.)
+  if (nodes.length === 0) {
+    return (
+      <div className="space-y-3 px-4 py-4">
+        <p className="text-sm font-semibold uppercase tracking-wide text-[var(--muted)]">TOGAF ADM</p>
+        <PanelEmpty
+          icon={Compass}
+          title="Sem cobertura para medir"
+          description="Canvas vazio — adicione nós para acompanhar as fases do Architecture Development Method."
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-3">

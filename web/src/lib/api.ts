@@ -522,11 +522,33 @@ export const api = {
     request<Record<string, unknown>>(`/api/v1/graphs/${graphId}/benchmark?target_nodes=${targetNodes}`, {
       method: "POST",
     }),
-  exportProjectAdrs: (projectId: string, adrs: unknown[]) =>
-    request<{ written: string[]; count: number }>(`/api/v1/projects/${projectId}/adrs/export`, {
+  // R13 (plano governance) — ADRs do projeto no DB (fim do /adrs/export em
+  // filesystem): POST faz upsert por slug (key) e retorna {count, ids};
+  // GET devolve o conjunto salvo. 429 → ApiRateLimitError, 404 se não for
+  // do projeto (tratamento igual cost/threat).
+  projectAdrs: (
+    projectId: string,
+    adrs: import("./types").AdrEntry[],
+    signal?: AbortSignal,
+  ) =>
+    request<{ count: number; ids: string[] }>(`/api/v1/projects/${projectId}/adrs`, {
       method: "POST",
       body: JSON.stringify({ adrs }),
+      signal,
     }),
+  getProjectAdrs: (projectId: string, signal?: AbortSignal) =>
+    request<{
+      adrs: Array<{
+        id: string;
+        key: string;
+        title: string;
+        status: string;
+        context: string;
+        decision: string;
+        consequences: string[];
+      }>;
+      count: number;
+    }>(`/api/v1/projects/${projectId}/adrs`, signal ? { signal } : undefined),
 };
 
 export type AiProvider = "omniroute" | "openai" | "anthropic" | "custom";

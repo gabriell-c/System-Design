@@ -1,7 +1,40 @@
 import type { Node } from "@xyflow/react";
-import { isArchData, type AdrEntry, type CanvasNodeData, type ProjectNfr } from "./types";
+import {
+  isArchData,
+  type AdrEntry,
+  type CanvasNodeData,
+  type NodeKind,
+  type ProjectNfr,
+} from "./types";
 import { KIND_META } from "./catalog";
 import { nfrSummary } from "./nfr";
+
+/**
+ * R10 (plano governance) — kinds de layout/estrutura: não expressam decisão
+ * de arquitetura e não geram ADR. Um kind novo no catálogo (KIND_META)
+ * entra no loop automaticamente; layout nunca entra.
+ */
+export const LAYOUT_KINDS = new Set<string>([
+  "zone",
+  "swimlane",
+  "note",
+  "cidr",
+  "tenant_boundary",
+]);
+
+/**
+ * Slug estável do título (mesma regra do backend: minúsculas,
+ * não a-z0-9 → "-", trim "-", máx. 60, fallback "adr"). É a chave do
+ * upsert de ADRs no projeto — não o id sequencial ADR-00N.
+ */
+export function adrSlug(title: string): string {
+  const slug = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60);
+  return slug || "adr";
+}
 
 function archNodes(nodes: Node<CanvasNodeData>[]) {
   return nodes.filter((n) => isArchData(n.data));
@@ -24,24 +57,29 @@ export function buildAdrs(
 
   const adrs: AdrEntry[] = [];
   let seq = 1;
+  // R10 — context acima de 280 é truncado com "…" (antes cortava sem sinal).
+  const baseContext = context.trim();
+  const ctx = baseContext.length > 280 ? `${baseContext.slice(0, 280)}…` : baseContext;
 
   const push = (title: string, decision: string, consequences: string[], ctxExtra = "") => {
     adrs.push({
       id: `ADR-${String(seq).padStart(3, "0")}`,
+      key: adrSlug(title),
       title,
       status: "proposto",
-      context: [context.trim().slice(0, 280), ctxExtra, nfrSummary(nfr)].filter(Boolean).join(" · "),
+      context: [ctx, ctxExtra, nfrSummary(nfr)].filter(Boolean).join(" · "),
       decision,
       consequences,
     });
     seq += 1;
   };
 
-  for (const kind of ["backend", "frontend", "database", "identity", "observability", "cloud", "integration"] as const) {
+  // R10 — kinds vêm do catálogo (kind novo entra de graça), menos LAYOUT_KINDS.
+  for (const kind of Object.keys(KIND_META).filter((k) => !LAYOUT_KINDS.has(k))) {
     const list = byKind.get(kind);
     if (!list?.length) continue;
     const labels = list.map((n) => (isArchData(n.data) ? n.data.label : n.id)).join(", ");
-    const meta = KIND_META[kind];
+    const meta = KIND_META[kind as NodeKind];
     push(
       `Escolha de ${meta.label}`,
       labels,
@@ -62,6 +100,14 @@ export function buildAdrs(
         "Documentar bases legais e DPA com fornecedores.",
       ],
     );
+  }
+
+  // R10 — nova ADR quando há chips de data_governance (antes sem consumidor).
+  const dataGovernance = nfr.data_governance ?? [];
+  if (dataGovernance.length) {
+    push("Governança de dados", dataGovernance.join(", "), [
+      "Registrar donos, retenção e bases legais antes do go-live.",
+    ]);
   }
 
   if (nfr.environments.has_prod) {
