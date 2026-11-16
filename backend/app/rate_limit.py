@@ -173,6 +173,18 @@ def rate_limit_threat(request: Request, user_key: str) -> None:
     _rate_limit(f"threat:{ip}:{user_key}", max_attempts=60, window_seconds=60)
 
 
+def rate_limit_governance(request: Request, user_key: str) -> None:
+    """Rate limit: 30 governance requests per 60 seconds per IP+user (R3).
+
+    Rotas de governança (policy/consistência escaneiam todos os grafos do
+    projeto; RACI agrega; benchmark roda workload) — mesmo teto de rede
+    (30/60s), em bucket próprio (`governance:`): exaurir o limite de
+    governança não trava rede/threat/custo e vice-versa.
+    """
+    ip = request.client.host if request.client else "unknown"
+    _rate_limit(f"governance:{ip}:{user_key}", max_attempts=30, window_seconds=60)
+
+
 # ---------------------------------------------------------------------------
 # Per-user daily LLM analyze budget (P1.9c / item 30)
 # Os tetos são constantes nomeadas; o enforcement é DURÁVEL em SQLite

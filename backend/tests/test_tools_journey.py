@@ -125,7 +125,7 @@ def test_user_journey_all_tool_surfaces(client, no_omniroute):
     assert client.post(f"/api/v1/graphs/{gid}/benchmark").status_code == 200
     assert (
         client.post(
-            f"/api/v1/projects/{pid}/adrs/export",
+            f"/api/v1/projects/{pid}/adrs",
             json={
                 "adrs": [
                     {
@@ -134,13 +134,16 @@ def test_user_journey_all_tool_surfaces(client, no_omniroute):
                         "status": "accepted",
                         "context": "API",
                         "decision": "FastAPI",
-                        "consequences": "async",
+                        "consequences": ["async"],
                     }
                 ]
             },
         ).status_code
         == 200
     )
+    adrs = client.get(f"/api/v1/projects/{pid}/adrs").json()
+    assert adrs["count"] == 1
+    assert adrs["adrs"][0]["id"] == "ADR-001"
 
     assert client.get("/api/v1/simulations/presets").status_code == 200
     assert client.get("/api/v1/settings/ai").status_code == 200
