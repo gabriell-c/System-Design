@@ -54,6 +54,10 @@ class ProjectNfr(BaseModel):
     # P1.2.5: Cenários de simulação persistidos
     simulation_scenarios: list[dict[str, Any]] = Field(default_factory=list)
 
+    # RACI agregada: times que participam da matriz além do owner_team
+    # (aditivo — default vazio mantém o roundtrip de NFRs antigas).
+    raci_teams: list[str] = Field(default_factory=list)
+
 
 class GraphPayload(BaseModel):
     name: str = Field(min_length=1, max_length=200)

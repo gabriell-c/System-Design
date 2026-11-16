@@ -1,3 +1,4 @@
+from app.models.adr import AdrRecord
 from app.models.ai_usage import AiUsage
 from app.models.graph import (
     AuditEntry,
@@ -16,6 +17,7 @@ from app.models.settings import AiSettings
 from app.models.user import User
 
 __all__ = [
+    "AdrRecord",
     "AiSettings",
     "AiUsage",
     "AuditEntry",

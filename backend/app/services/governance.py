@@ -1,113 +1,126 @@
-"""P0.4.1 / P0.4.3 — Governança: ADRs persistidos e matriz RACI."""
+"""P0.4.1 / P0.4.3 — Matriz RACI agregada dos grafos do projeto.
+
+`build_raci_matrix(graphs)` é pura sobre os grafos: `graphs` é uma lista de
+dicts `{graph_id, graph_name, owner_team, nodes, raci_teams}` (todas as
+chaves opcionais / None-safe). Accountable e responsible vêm de
+`owner_team ∪ raci_teams` (o primeiro não vazio = accountable; responsible
+é o MESMO time — não há mais sufixos `-dev`/`-oncall` inventados).
+As células Consulted/Informed usam constantes nomeadas: defaults quando
+times não configurados.
+"""
 
 from __future__ import annotations
 
-import re
-from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
-DEFAULT_ROLES = ("Accountable", "Responsible", "Consulted", "Informed")
+DEFAULT_ROLES: tuple[str, ...] = ("Accountable", "Responsible", "Consulted", "Informed")
+
+# Defaults quando times não configurados.
+DEFAULT_RACI_ACCOUNTABLE = "platform-team"
+DEFAULT_RACI_CONSULTED = "security-team"
+DEFAULT_RACI_INFORMED = "product"
+
+# Zonas de infra: células "infra-flavored", também via constantes nomeadas.
+ZONE_RACI_ZONE_KINDS = {"vpc", "region", "security_boundary"}
+DEFAULT_RACI_ZONE_ACCOUNTABLE = "infra-lead"
+DEFAULT_RACI_ZONE_CONSULTED = "network-team"
+DEFAULT_RACI_ZONE_INFORMED = "all-squads"
+
+# Zonas de layout não viram linha de componente.
+LAYOUT_NODE_KINDS = {"zone", "swimlane", "note", "cidr", "tenant_boundary"}
+
+MAX_RACI_ROWS = 40
+ZONE_COMPONENT_PREFIX = "Zona · "
+MULTI_GRAPH_SEPARATOR = " · "
+FALLBACK_COMPONENT = "Pacote de arquitetura"
+DEFAULT_COMPONENT_LABEL = "Component"
 
 
-def build_raci_matrix(
-    nodes: list[dict[str, Any]],
-    owner_team: str | None = None,
-) -> dict[str, Any]:
-    """Gera RACI a partir de blocos/zonas e owner_team do grafo."""
+def build_raci_matrix(graphs: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Matriz RACI agregada de um projeto (um conjunto de linhas por grafo).
+
+    Com mais de 1 grafo, o componente ganha o prefixo
+    `"{graph_name} · {label}"`; TODAS as linhas carregam `graph_id` /
+    `graph_name`. Teto de {MAX_RACI_ROWS} linhas; projeto vazio → linha
+    fallback "{FALLBACK_COMPONENT}".
+    """
+    graphs = list(graphs or [])
     rows: list[dict[str, Any]] = []
-    team = owner_team or "platform-team"
+    for graph in graphs:
+        if not isinstance(graph, dict):
+            continue
+        rows.extend(_rows_for_graph(graph, multi_graph=len(graphs) > 1))
+    if not rows:
+        first = graphs[0] if graphs and isinstance(graphs[0], dict) else None
+        rows.append(
+            _fallback_row(
+                (first or {}).get("graph_id"),
+                (first or {}).get("graph_name"),
+            )
+        )
+    return {"roles": list(DEFAULT_ROLES), "rows": rows[:MAX_RACI_ROWS]}
 
+
+def _first_team(graph: dict[str, Any]) -> str:
+    """`owner_team ∪ raci_teams`: o primeiro não vazio; senão o default nomeado."""
+    candidates: list[Any] = [graph.get("owner_team")]
+    teams = graph.get("raci_teams")
+    if isinstance(teams, (list, tuple)):
+        candidates.extend(teams)
+    for team in candidates:
+        value = str(team or "").strip()
+        if value:
+            return value
+    return DEFAULT_RACI_ACCOUNTABLE
+
+
+def _team_row(component: str, team: str, graph_id: Any, graph_name: Any) -> dict[str, Any]:
+    return {
+        "component": component,
+        "accountable": team,
+        "responsible": team,  # mesmo time — fim dos sufixos -dev/-oncall
+        "consulted": DEFAULT_RACI_CONSULTED,
+        "informed": DEFAULT_RACI_INFORMED,
+        "graph_id": graph_id,
+        "graph_name": graph_name,
+    }
+
+
+def _zone_row(component: str, graph_id: Any, graph_name: Any) -> dict[str, Any]:
+    return {
+        "component": ZONE_COMPONENT_PREFIX + component,
+        "accountable": DEFAULT_RACI_ZONE_ACCOUNTABLE,
+        "responsible": DEFAULT_RACI_ZONE_ACCOUNTABLE,
+        "consulted": DEFAULT_RACI_ZONE_CONSULTED,
+        "informed": DEFAULT_RACI_ZONE_INFORMED,
+        "graph_id": graph_id,
+        "graph_name": graph_name,
+    }
+
+
+def _fallback_row(graph_id: Any, graph_name: Any) -> dict[str, Any]:
+    return _team_row(FALLBACK_COMPONENT, DEFAULT_RACI_ACCOUNTABLE, graph_id, graph_name)
+
+
+def _rows_for_graph(graph: dict[str, Any], multi_graph: bool) -> list[dict[str, Any]]:
+    raw_nodes = graph.get("nodes")
+    nodes = raw_nodes if isinstance(raw_nodes, list) else []
+    team = _first_team(graph)
+    graph_id = graph.get("graph_id")
+    graph_name = graph.get("graph_name")
+    out: list[dict[str, Any]] = []
     for node in nodes:
+        if not isinstance(node, dict):
+            continue
         data = node.get("data") if isinstance(node.get("data"), dict) else {}
         kind = data.get("kind")
-        label = str(data.get("label") or node.get("id") or "Component")
+        label = str(data.get("label") or node.get("id") or DEFAULT_COMPONENT_LABEL)
+        name = str(graph_name or "").strip()
+        component = f"{name}{MULTI_GRAPH_SEPARATOR}{label}" if multi_graph and name else label
         if kind == "block":
-            rows.append(
-                {
-                    "component": label,
-                    "accountable": team,
-                    "responsible": f"{team}-dev",
-                    "consulted": "security-team",
-                    "informed": "product",
-                }
-            )
-        elif kind == "zone" and data.get("zoneKind") in ("vpc", "region", "security_boundary"):
-            rows.append(
-                {
-                    "component": f"Zona · {label}",
-                    "accountable": "infra-lead",
-                    "responsible": team,
-                    "consulted": "network-team",
-                    "informed": "all-squads",
-                }
-            )
-        elif kind not in ("zone", "swimlane", "note", "cidr", "tenant_boundary") and data.get("catalogId"):
-            rows.append(
-                {
-                    "component": label,
-                    "accountable": team,
-                    "responsible": f"{team}-oncall",
-                    "consulted": "architect",
-                    "informed": "stakeholders",
-                }
-            )
-
-    if not rows:
-        rows.append(
-            {
-                "component": "Pacote de arquitetura",
-                "accountable": team,
-                "responsible": team,
-                "consulted": "security-team",
-                "informed": "leadership",
-            }
-        )
-
-    return {"roles": list(DEFAULT_ROLES), "rows": rows[:40]}
-
-
-def _slug(text: str) -> str:
-    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
-    return s[:60] or "adr"
-
-
-def persist_adrs_markdown(project_id: str, adrs: list[dict[str, Any]], base_dir: Path | None = None) -> list[str]:
-    """Grava ADRs em docs/adr/{project_id}/."""
-    root = base_dir or Path(__file__).resolve().parents[3] / "docs" / "adr"
-    target = root / project_id
-    target.mkdir(parents=True, exist_ok=True)
-    written: list[str] = []
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-
-    for adr in adrs:
-        adr_id = str(adr.get("id") or "ADR-000")
-        title = str(adr.get("title") or "Decisão")
-        fname = f"{adr_id.lower().replace(' ', '-')}-{_slug(title)}.md"
-        path = target / fname
-        consequences = adr.get("consequences") or []
-        if isinstance(consequences, list):
-            cons_lines = "\n".join(f"- {c}" for c in consequences)
-        else:
-            cons_lines = str(consequences)
-        body = f"""# {adr_id}: {title}
-
-Status: {adr.get('status', 'proposed')}
-Date: {now}
-
-## Contexto
-
-{adr.get('context', '')}
-
-## Decisão
-
-{adr.get('decision', '')}
-
-## Consequências
-
-{cons_lines}
-"""
-        path.write_text(body, encoding="utf-8")
-        written.append(str(path.relative_to(root.parent.parent)))
-
-    return written
+            out.append(_team_row(component, team, graph_id, graph_name))
+        elif kind == "zone" and data.get("zoneKind") in ZONE_RACI_ZONE_KINDS:
+            out.append(_zone_row(component, graph_id, graph_name))
+        elif kind not in LAYOUT_NODE_KINDS and data.get("catalogId"):
+            out.append(_team_row(component, team, graph_id, graph_name))
+    return out

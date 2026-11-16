@@ -15,6 +15,7 @@ from app.logging_config import (
 )
 from app.middleware.audit import AuditMiddleware
 from app.models import (  # noqa: F401 — register metadata
+    AdrRecord,
     AiSettings,
     AiUsage,
     AuditEntry,
