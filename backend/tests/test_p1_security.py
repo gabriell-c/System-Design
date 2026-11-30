@@ -95,6 +95,33 @@ def _drain_until(ws, mtype: str, attempts: int = 10) -> dict:
     raise AssertionError(f"mensagem do tipo {mtype!r} não chegou na sala")
 
 
+def _drain_collab_tasks_impl() -> None:
+    """R1 — espera tasks de colaboração em voo (flush de persistência,
+    collab_persist) terminarem antes do portal do TestClient morrer: um write
+    em vigo no drop_all do teste seguinte (SQLite in-memory) viraria flake.
+    Só tasks de loop VIVO contam — task de loop fechado é abandonada."""
+    import app.routes.ws as ws_mod
+    from app.services import collab_persist
+
+    def _alive(task) -> bool:
+        loop = getattr(task, "_loop", None)
+        return loop is not None and loop.is_running()
+
+    deadline = time.monotonic() + 5.0
+    live: list = []
+    while time.monotonic() < deadline:
+        live = [
+            t
+            for t in ws_mod._pending_tasks
+            if not t.done() and t.get_name() != "ws-sweeper" and _alive(t)
+        ]
+        live += [t for t in collab_persist._task_refs if not t.done() and _alive(t)]
+        if not live:
+            return
+        time.sleep(0.05)
+    pytest.fail(f"tasks de colaboração pendentes após 5s: {live}")
+
+
 class TestWsCollab:
     """P1.1 + P2 — /ws/collab (contrato web/src/lib/collab.ts): auth por
     cookie, presença 100% do servidor, snapshot/state-update, closes 4001/4003."""
@@ -106,6 +133,12 @@ class TestWsCollab:
         monkeypatch.setattr(ws_mod, "_rooms", {})
         monkeypatch.setattr(ws_mod, "_presence", {})
         monkeypatch.setattr(ws_mod, "_room_state", {})
+
+    @pytest.fixture(autouse=True)
+    def _drain_collab_tasks(self, client):
+        """R1 — flush da sala (room-empty) termina antes do portal morrer."""
+        yield
+        _drain_collab_tasks_impl()
 
     @staticmethod
     def _graph(client, nodes=None) -> str:
@@ -294,6 +327,12 @@ class TestWsLegacy:
         monkeypatch.setattr(ws_mod, "_rooms", {})
         monkeypatch.setattr(ws_mod, "_presence", {})
         monkeypatch.setattr(ws_mod, "_room_state", {})
+
+    @pytest.fixture(autouse=True)
+    def _drain_collab_tasks(self, client):
+        """R1 — flush da sala (room-empty) termina antes do portal morrer."""
+        yield
+        _drain_collab_tasks_impl()
 
     def test_anonymous_closes_4001(self, anonymous_client):
         gid = "00000000-0000-0000-0000-000000000000"
@@ -509,6 +548,27 @@ class TestCommentModeration:
         gid, cid = self._graph_and_comment(client)
         assert client.patch(f"/api/v1/graphs/{gid}/comments/{cid}", json={"text": "editado"}).status_code == 200
         assert client.delete(f"/api/v1/graphs/{gid}/comments/{cid}").status_code == 200
+
+    def test_missing_comment_404_detail_pt_br(self, client):
+        """R9 — 404 de comentário com detail pt-BR (não vaza "not found" em inglês)."""
+        gid, _ = self._graph_and_comment(client)
+        missing = "00000000-0000-0000-0000-000000000001"
+        patch = client.patch(f"/api/v1/graphs/{gid}/comments/{missing}", json={"text": "t"})
+        assert patch.status_code == 404
+        assert patch.json()["detail"] == "Comentário não encontrado"
+        delete = client.delete(f"/api/v1/graphs/{gid}/comments/{missing}")
+        assert delete.status_code == 404
+        assert delete.json()["detail"] == "Comentário não encontrado"
+
+    def test_comment_author_is_email_not_anonymous(self, client):
+        """R9 — branch morto `if user else "anonymous"` fora: autoria é o e-mail
+        do usuário autenticado (get_current_user nunca é None)."""
+        gid, cid = self._graph_and_comment(client)
+        me = client.get("/api/v1/auth/me").json()
+        out = client.get(f"/api/v1/graphs/{gid}/comments").json()
+        item = next(i for i in out["items"] if i["id"] == cid)
+        assert item["author"] == me["email"]
+        assert item["author"] != "anonymous"
 
 
 class TestSessionInvalidation:

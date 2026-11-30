@@ -69,7 +69,10 @@ def create_comment(graph_id: str, payload: CommentCreate, db: Session = Depends(
         graph_id=graph_id,
         node_id=payload.node_id,
         text=text,
-        author=user.email if user else "anonymous",
+        # R9 — get_current_user nunca devolve None (branch morto removido);
+        # e-mail vazio é raro; fallback "anonymous" estável p/ moderação
+        # (compatível com dados existentes e com routes/annotation.py).
+        author=user.email or "anonymous",
         position_x=payload.position_x,
         position_y=payload.position_y,
         assignee=payload.assignee,
@@ -96,10 +99,10 @@ def update_comment(
     graph = get_graph_or_404(db, user, graph_id)
     comment = db.query(Comment).filter(Comment.id == comment_id, Comment.graph_id == graph_id).first()
     if not comment:
-        raise HTTPException(status_code=404, detail="Comment not found")
+        raise HTTPException(status_code=404, detail="Comentário não encontrado")
     # P1.11 — edição: autor, dono do grafo ou senior (regra compartilhada).
     if not can_moderate_comment(db, user, graph, comment):
-        raise HTTPException(status_code=404, detail="Comment not found")
+        raise HTTPException(status_code=404, detail="Comentário não encontrado")
     if payload.text is not None:
         comment.text = payload.text.strip()
         comment.mentions_json = json.dumps(extract_mentions(comment.text), ensure_ascii=False)
@@ -119,10 +122,10 @@ def delete_comment(graph_id: str, comment_id: str, db: Session = Depends(get_db)
     graph = get_graph_or_404(db, user, graph_id)
     comment = db.query(Comment).filter(Comment.id == comment_id, Comment.graph_id == graph_id).first()
     if not comment:
-        raise HTTPException(status_code=404, detail="Comment not found")
+        raise HTTPException(status_code=404, detail="Comentário não encontrado")
     # P1.11 — remoção: autor, dono do grafo ou senior (regra compartilhada).
     if not can_moderate_comment(db, user, graph, comment):
-        raise HTTPException(status_code=404, detail="Comment not found")
+        raise HTTPException(status_code=404, detail="Comentário não encontrado")
     cid = comment.id
     db.delete(comment)
     db.commit()
