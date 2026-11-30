@@ -1,11 +1,24 @@
 "use client";
 
+/**
+ * Export de canvas: PNG (html-to-image), PDF (print window) e pacote
+ * único de markdown com diagrama embutido.
+ *
+ * Limitações documentadas (R20):
+ * - html-to-image: assets cross-origin e webfonts podem não renderizar
+ *   no capture (CORS bloqueia → fonte/imagem ausente no PNG).
+ * - PDF = janela de impressão ("Salvar como PDF" do browser); geração
+ *   direta com jsPDF é roadmap — sem dependência nova hoje.
+ */
+
 import type { Edge, Node } from "@xyflow/react";
 import { getNodesBounds, getViewportForBounds } from "@xyflow/react";
 import { toPng } from "html-to-image";
 import {
   downloadDataUrl,
+  toArchitectureMarkdown,
   toArchitecturePrintHtml,
+  type ExportComment,
 } from "./export";
 import type { AnalysisResult, CanvasNodeData, ProjectNfr } from "./types";
 import {
@@ -116,6 +129,13 @@ export async function captureCanvasPng(
   }
 }
 
+/**
+ * Exporta o diagrama do canvas em PNG.
+ *
+ * R10 — `boardReady` default `false`: gera o diagrama limpo, sem title
+ * block/legenda. Callers que querem o artefato board-ready passam
+ * `boardReady: true` explicitamente (e o `meta` correspondente).
+ */
 export async function exportArchitecturePng(
   filename: string,
   nodes: Node<CanvasNodeData>[],
@@ -129,7 +149,7 @@ export async function exportArchitecturePng(
   },
 ): Promise<void> {
   const dataUrl = await captureCanvasPng(nodes, {
-    boardReady: options?.boardReady ?? true,
+    boardReady: options?.boardReady ?? false,
     meta: options?.meta,
     width: options?.width,
     height: options?.height,
@@ -139,6 +159,13 @@ export async function exportArchitecturePng(
   downloadDataUrl(filename, dataUrl);
 }
 
+/**
+ * Exporta o pacote em PDF via janela de impressão (R20 — sem jsPDF).
+ *
+ * R13 — retorna `{ diagramIncluded }`: true quando a captura do diagrama
+ * foi bem-sucedida; o menu pode avisar o usuário quando `false`
+ * ("o PDF saiu só com o texto"). Throw em pop-up bloqueado inalterado.
+ */
 export async function exportArchitecturePdf(
   name: string,
   nodes: Node<CanvasNodeData>[],
@@ -150,7 +177,7 @@ export async function exportArchitecturePdf(
     includeDiagram?: boolean;
     meta?: BoardExportMeta;
   },
-): Promise<void> {
+): Promise<{ diagramIncluded: boolean }> {
   let diagramDataUrl: string | null = null;
   if (options?.includeDiagram !== false && nodes.length > 0) {
     try {
@@ -177,4 +204,61 @@ export async function exportArchitecturePdf(
   win.document.open();
   win.document.write(html);
   win.document.close();
+  return { diagramIncluded: diagramDataUrl != null };
+}
+
+/**
+ * R8 — pacote único de arquitetura: um único arquivo `.md` com o diagrama
+ * embutido como `![Diagrama da arquitetura](dataURL)` (PNG board-ready
+ * 1400x780 em base64), logo abaixo do título, + comentários abertos
+ * (R9, via `opts.comments`).
+ *
+ * Nota: o base64 do PNG faz o pacote chegar a 2-4MB em grafos grandes
+ * (aceitável para PR/Notion). Se a captura falhar (sem canvas na página),
+ * o pacote é gerado sem o diagrama. `kb` = tamanho do markdown em KB.
+ */
+export async function toArchitecturePackageSingleFile(
+  name: string,
+  nodes: Node<CanvasNodeData>[],
+  edges: Edge[],
+  opts?: {
+    context?: string;
+    nfr?: ProjectNfr | null;
+    analysis?: AnalysisResult | null;
+    comments?: ExportComment[];
+  },
+): Promise<{ markdown: string; kb: number }> {
+  let diagramDataUrl: string | null = null;
+  if (nodes.length > 0) {
+    try {
+      diagramDataUrl = await captureCanvasPng(nodes, {
+        width: 1400,
+        height: 780,
+        boardReady: true,
+        meta: { title: name, nfr: opts?.nfr },
+      });
+    } catch {
+      diagramDataUrl = null;
+    }
+  }
+  const markdown = injectDiagramAfterTitle(
+    toArchitectureMarkdown(name, nodes, edges, {
+      context: opts?.context,
+      nfr: opts?.nfr,
+      analysis: opts?.analysis,
+      comments: opts?.comments,
+    }),
+    diagramDataUrl,
+  );
+  return { markdown, kb: Math.round(markdown.length / 1024) };
+}
+
+/** Insere a imagem do diagrama logo após a linha `# título`. */
+function injectDiagramAfterTitle(markdown: string, diagramDataUrl: string | null): string {
+  if (!diagramDataUrl) return markdown;
+  const lines = markdown.split("\n");
+  const titleIndex = lines.findIndex((line) => line.startsWith("# "));
+  const at = titleIndex === -1 ? 0 : titleIndex + 1;
+  lines.splice(at, 0, "", `![Diagrama da arquitetura](${diagramDataUrl})`);
+  return lines.join("\n");
 }

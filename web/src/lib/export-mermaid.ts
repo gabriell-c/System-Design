@@ -7,8 +7,10 @@ import type { Edge, Node } from "@xyflow/react";
 import type { CanvasNodeData, ZoneNodeData } from "./types";
 import { isZoneData, isArchData } from "./types";
 
-export function exportToMermaid(nodes: Node<CanvasNodeData>[], edges: Edge[], _projectName = "Architecture"): string {
+export function exportToMermaid(nodes: Node<CanvasNodeData>[], edges: Edge[], projectName = "Architecture"): string {
   const lines: string[] = [];
+  // R12 — título no comentário da 1ª linha (quando não vazio).
+  if (projectName.trim()) lines.push(`%% ${projectName}`);
   lines.push("flowchart TB");
   lines.push("    subgraph nodes [Nodes]");
 

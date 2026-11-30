@@ -3,7 +3,7 @@ import test from "node:test";
 import { toArchitectureMarkdown } from "./export.ts";
 import { emptyNfr } from "./nfr.ts";
 
-test("architecture package markdown includes vistas scorecard and how-to-test", () => {
+test("architecture package markdown includes vistas scorecard, no 'Como testar' filler", () => {
   const nfr = {
     ...emptyNfr(),
     arch_style: "serverless" as const,
@@ -58,7 +58,7 @@ test("architecture package markdown includes vistas scorecard and how-to-test", 
   });
   assert.match(md, /## Vistas AN \/ AD \/ AA \/ AI/);
   assert.match(md, /### Review scorecard/);
-  assert.match(md, /## Como testar/);
+  assert.doesNotMatch(md, /## Como testar/);
   assert.match(md, /Architecture Package/);
   assert.match(md, /Login/);
   assert.match(md, /Caminho crítico/);

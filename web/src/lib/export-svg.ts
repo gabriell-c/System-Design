@@ -1,9 +1,24 @@
-/** SVG export from the canvas — clean, vector, board-ready. */
+/**
+ * SVG export from the canvas — clean, vector, board-ready.
+ *
+ * R18 — SVG simplificado: sem Excalidraw/desenho livre, sem zonas —
+ * apenas nós (retângulo + label + kind) com viewBox calculado pelos
+ * bounds reais dos nós (fit-to-bounds, sem clamping para o frame
+ * 0..1600x900). `width`/`height` em `renderSvg` são fallback para o
+ * canvas vazio; posições fora do 0,0 do canvas sobrevivem intactas.
+ */
 
 import type { Edge, Node } from "@xyflow/react";
 import type { CanvasNodeData } from "./types";
 
 const NS = "http://www.w3.org/2000/svg";
+const FALLBACK_VIEWBOX_W = 1600;
+const FALLBACK_VIEWBOX_H = 900;
+const VIEWBOX_PADDING = 48;
+const DEFAULT_NODE_W = 220;
+const DEFAULT_NODE_H = 88;
+
+type FittedBox = { x: number; y: number; width: number; height: number };
 
 function el(tag: string, attrs: Record<string, string> = {}) {
   const e = document.createElementNS(NS, tag);
@@ -18,26 +33,61 @@ function textNode(content: string, attrs: Record<string, string> = {}) {
   return t;
 }
 
-function svgForNodes(nodes: Node<CanvasNodeData>[], opts?: { width?: number; height?: number; padding?: number }) {
-  const W = opts?.width ?? 1600;
-  const H = opts?.height ?? 900;
-  const P = opts?.padding ?? 48;
+/**
+ * R18 — fit-to-bounds: min/max das posições dos nós (incluindo
+ * width/height), com padding de 48 em cada lado. Canvas vazio →
+ * fallback 1600x900 a partir de 0,0.
+ */
+function fittedBox(nodes: Node<CanvasNodeData>[], fallback?: { w?: number; h?: number }): FittedBox {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const n of nodes) {
+    const w = Number(n.width ?? DEFAULT_NODE_W);
+    const h = Number(n.height ?? DEFAULT_NODE_H);
+    minX = Math.min(minX, n.position.x);
+    minY = Math.min(minY, n.position.y);
+    maxX = Math.max(maxX, n.position.x + w);
+    maxY = Math.max(maxY, n.position.y + h);
+  }
+  if (!Number.isFinite(minX)) {
+    return { x: 0, y: 0, width: fallback?.w ?? FALLBACK_VIEWBOX_W, height: fallback?.h ?? FALLBACK_VIEWBOX_H };
+  }
+  return {
+    x: minX - VIEWBOX_PADDING,
+    y: minY - VIEWBOX_PADDING,
+    width: maxX - minX + VIEWBOX_PADDING * 2,
+    height: maxY - minY + VIEWBOX_PADDING * 2,
+  };
+}
+
+function svgForNodes(nodes: Node<CanvasNodeData>[], opts?: { width?: number; height?: number }) {
+  const box = fittedBox(nodes, { w: opts?.width, h: opts?.height });
   const svg = el("svg", {
     xmlns: NS,
-    width: String(W),
-    height: String(H),
-    viewBox: `0 0 ${W} ${H}`,
+    width: String(box.width),
+    height: String(box.height),
+    viewBox: `${box.x} ${box.y} ${box.width} ${box.height}`,
   });
 
-  // Background
-  svg.appendChild(el("rect", { x: "0", y: "0", width: String(W), height: String(H), fill: "#070b10" }));
+  // Background cobrindo o box ajustado (não um frame fixo).
+  svg.appendChild(
+    el("rect", {
+      x: String(box.x),
+      y: String(box.y),
+      width: String(box.width),
+      height: String(box.height),
+      fill: "#070b10",
+    }),
+  );
 
-  // Nodes
+  // Nodes — posições transladas para a origem do box (sem clamping, R18).
   for (const n of nodes) {
-    const x = Math.max(P, Math.min(W - P, n.position.x));
-    const y = Math.max(P, Math.min(H - P, n.position.y));
-    const w = Number(n.width ?? 220);
-    const h = Number(n.height ?? 88);
+    const x = n.position.x - box.x;
+    const y = n.position.y - box.y;
+    const w = Number(n.width ?? DEFAULT_NODE_W);
+    const h = Number(n.height ?? DEFAULT_NODE_H);
     const label = n.data.label ?? "";
     const kind = n.data.kind ?? "";
 
@@ -76,18 +126,22 @@ function svgForNodes(nodes: Node<CanvasNodeData>[], opts?: { width?: number; hei
     }
   }
 
-  return svg;
+  return { svg, box };
 }
 
-export function renderSvg(nodes: Node<CanvasNodeData>[], edges: Edge[], opts: { title: string; width?: number; height?: number } = { title: "Arquitetura" }) {
-  const W = opts.width ?? 1600;
-  const H = opts.height ?? 900;
-  const svg = svgForNodes(nodes, { width: W, height: H });
+export function renderSvg(
+  nodes: Node<CanvasNodeData>[],
+  edges: Edge[],
+  opts: { title: string; width?: number; height?: number } = { title: "Arquitetura" },
+) {
+  const { svg, box } = svgForNodes(nodes, { width: opts.width, height: opts.height });
 
-  // Title block
-  const footer = el("g", { transform: `translate(24, ${H - 80})` });
+  // Title block ancorado na base do box ajustado.
+  const footer = el("g", { transform: `translate(${box.x + 24}, ${box.y + box.height - 80})` });
   footer.appendChild(textNode(opts.title, { fill: "#f1f5f9", "font-size": "16", "font-weight": "600" }));
-  footer.appendChild(textNode("Archia — System Design Editor", { x: "0", y: "24", fill: "#94a3b8", "font-size": "11" }));
+  footer.appendChild(
+    textNode("Archia — System Design Editor", { x: "0", y: "24", fill: "#94a3b8", "font-size": "11" }),
+  );
   svg.appendChild(footer);
 
   return new XMLSerializer().serializeToString(svg);

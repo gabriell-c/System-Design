@@ -4,7 +4,6 @@ import type {
   ArchNodeData,
   BlockNodeData,
   CanvasNodeData,
-  GraphRecord,
   NodeKind,
   ProjectNfr,
   ZoneNodeData,
@@ -39,8 +38,10 @@ function summarizeNfr(nfr: ProjectNfr): string {
   const parts: string[] = [];
   if (nfr.users_per_day != null) parts.push(`~${nfr.users_per_day}/dia`);
   if (nfr.budget_usd_month != null) parts.push(`US$${nfr.budget_usd_month}/mês`);
-  if (nfr.availability_pct != null) parts.push(`${nfr.availability_pct}%`);
-  if (nfr.latency_p99_ms != null) parts.push(`p99 ${nfr.latency_p99_ms}ms`);
+  const avail = nfr.slo_availability_pct ?? nfr.availability_pct;
+  const lat = nfr.slo_latency_p99_ms ?? nfr.latency_p99_ms;
+  if (avail != null) parts.push(`${avail}%`);
+  if (lat != null) parts.push(`p99 ${lat}ms`);
   if (nfr.compliance.length) parts.push(nfr.compliance.join(", "));
   if (nfr.team_size != null) parts.push(`time ${nfr.team_size}`);
   return parts.join(" · ") || "NFRs ainda não preenchidos";
@@ -48,6 +49,7 @@ function summarizeNfr(nfr: ProjectNfr): string {
 
 export type GraphExport = {
   format: "system-design-saas.graph";
+  /** Versão do formato (1). Exports legacy podem omitir o campo — aceitos no import. */
   version: 1;
   name: string;
   context?: string;
@@ -60,9 +62,27 @@ export type GraphExport = {
   checksum?: string;
 };
 
-/** Stable JSON for hashing — sorted keys, no checksum field. */
+/**
+ * Stable JSON for hashing — keys sorted recursively at EVERY level of the
+ * tree (arrays keep their order). Shuffling the key order of the same
+ * payload — including nested objects — produces the identical string, and
+ * therefore the identical checksum (R1).
+ */
+function deepSortValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(deepSortValue);
+  if (value !== null && typeof value === "object") {
+    const source = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(source).sort()) {
+      sorted[key] = deepSortValue(source[key]);
+    }
+    return sorted;
+  }
+  return value;
+}
+
 export function canonicalExportPayload(payload: Omit<GraphExport, "checksum">): string {
-  return JSON.stringify(payload, Object.keys(payload).sort());
+  return JSON.stringify(deepSortValue(payload));
 }
 
 export async function sha256Hex(text: string): Promise<string> {
@@ -104,6 +124,11 @@ export async function parseImportPayload(raw: unknown): Promise<GraphExport> {
   if (data.format !== "system-design-saas.graph") {
     throw new Error("Arquivo não é um export deste editor.");
   }
+  // R2 — version gate: version 1 (or absent — legacy file, documented) is
+  // accepted; any other version fails with a clear pt-BR message.
+  if (data.version !== undefined && data.version !== 1) {
+    throw new Error("Versão do export não suportada por esta versão do Archia.");
+  }
   if (!Array.isArray(data.nodes) || !Array.isArray(data.edges)) {
     throw new Error("Export sem nodes/edges.");
   }
@@ -121,23 +146,33 @@ export async function parseImportPayload(raw: unknown): Promise<GraphExport> {
   if (typeof data.checksum === "string" && data.checksum.length > 0) {
     const expected = await sha256Hex(canonicalExportPayload(parsed));
     if (expected !== data.checksum) {
-      throw new Error("Arquivo corrompido: checksum não corresponde.");
+      throw new Error(
+        "Arquivo corrompido: checksum não corresponde — pode ter sido gerado por outra versão do Archia; remova o campo checksum do arquivo e tente de novo.",
+      );
     }
     parsed.checksum = data.checksum;
   }
   return parsed;
 }
 
+/** Teto de caracteres para nomes de arquivo slugificados (R12). */
+const SLUG_MAX_LENGTH = 80;
+
 export function slugifyFilename(value: string): string {
-  return (
+  const slug =
     value
       .toLowerCase()
       .normalize("NFD")
       .replace(/[\u0300-\u036f]/g, "")
       .replace(/[^a-z0-9]+/g, "-")
-      .replace(/(^-|-$)/g, "") || "arquitetura"
-  );
+      .replace(/^-+|-+$/g, "")
+      .slice(0, SLUG_MAX_LENGTH)
+      .replace(/^-+|-+$/g, "");
+  return slug || "arquitetura";
 }
+
+/** Atraso (ms) entre o clique de download e a revoga\u00e7\u00e3o da URL do Blob. */
+const REVOKE_OBJECT_URL_DELAY_MS = 1000;
 
 export function downloadBlob(filename: string, blob: Blob): void {
   const url = URL.createObjectURL(blob);
@@ -145,7 +180,8 @@ export function downloadBlob(filename: string, blob: Blob): void {
   link.href = url;
   link.download = filename;
   link.click();
-  URL.revokeObjectURL(url);
+  // A revoga\u00e7\u00e3o \u00e9 adiada para n\u00e3o derrubar a URL no meio do download.
+  setTimeout(() => URL.revokeObjectURL(url), REVOKE_OBJECT_URL_DELAY_MS);
 }
 
 export function downloadJson(filename: string, payload: unknown): void {
@@ -161,20 +197,6 @@ export function downloadDataUrl(filename: string, dataUrl: string): void {
   link.href = dataUrl;
   link.download = filename;
   link.click();
-}
-
-export function recordToExport(graph: GraphRecord): GraphExport {
-  return {
-    format: "system-design-saas.graph",
-    version: 1,
-    name: graph.name,
-    context: graph.context ?? "",
-    nfr: graph.nfr ?? null,
-    exportedAt: graph.updated_at,
-    nodes: graph.nodes as Node<CanvasNodeData>[],
-    edges: graph.edges as Edge[],
-    analysis: graph.analysis,
-  };
 }
 
 function nodeLabel(node: Node<CanvasNodeData>): string {
@@ -218,6 +240,19 @@ function edgeLine(edge: Edge, nodes: Node<CanvasNodeData>[]): string {
   return `${prefix}${src ? nodeLabel(src) : edge.source} → ${tgt ? nodeLabel(tgt) : edge.target}${suffix}`;
 }
 
+/** Comentário aberto para a seção "Comentários abertos" do pacote MD (R9). */
+export type ExportComment = {
+  author: string;
+  text: string;
+  resolved?: boolean;
+};
+
+/** ISO → exibição local pt-BR; string crua que não parseia passa como está. */
+function formatWhen(value: string): string {
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleString("pt-BR");
+}
+
 export function toArchitectureMarkdown(
   name: string,
   nodes: Node<CanvasNodeData>[],
@@ -227,14 +262,18 @@ export function toArchitectureMarkdown(
     nfr?: ProjectNfr | null;
     analysis?: AnalysisResult | null;
     exportedAt?: string;
+    /** R9 — comentários; só os não-resolvidos entram na seção. */
+    comments?: ExportComment[];
   },
 ): string {
   const title = name.trim() || "Arquitetura sem nome";
-  const when = options?.exportedAt ?? new Date().toISOString();
+  const when = formatWhen(options?.exportedAt ?? new Date().toISOString());
   const context = options?.context?.trim() ?? "";
   const nfr = options?.nfr ?? null;
   const analysis = options?.analysis ?? null;
   const groups = listByDomain(nodes);
+  const zoneNodes = nodes.filter((n) => isZoneData(n.data));
+  const cardNodes = nodes.filter((n) => isArchData(n.data));
   const lines: string[] = [`# ${title}`, "", `> Exportado em ${when}`, ""];
 
   if (context) {
@@ -286,10 +325,15 @@ export function toArchitectureMarkdown(
       "### AA — Aplicação",
       `- Estilo: ${nfr.arch_style ?? analysis?.arch_style ?? "_não declarado_"}`,
       "",
-      "### AI — Runtime",
-      "_Ver zonas e componentes abaixo._",
-      "",
     );
+    // R7 — sem filler: a seção AI só aparece quando há material de verdade.
+    if (zoneNodes.length > 0 || cardNodes.length > 0) {
+      lines.push(
+        "### AI — Runtime",
+        `- Componentes e zonas listados acima (${zoneNodes.length} zonas · ${cardNodes.length} componente(s)).`,
+        "",
+      );
+    }
 
     if (nfr.critical_path_edge_ids?.length || nfr.failure_modes?.length) {
       lines.push("## Caminho crítico e falhas", "");
@@ -315,10 +359,9 @@ export function toArchitectureMarkdown(
   if (nodes.length === 0) {
     lines.push("_Nenhum componente no canvas._", "");
   } else {
-    const zones = nodes.filter((n) => isZoneData(n.data));
-    if (zones.length) {
+    if (zoneNodes.length) {
       lines.push("### Zonas de arquitetura", "");
-      for (const z of zones) {
+      for (const z of zoneNodes) {
         if (!isZoneData(z.data)) continue;
         lines.push(
           `- **${z.data.zoneKind}:** ${z.data.label}${z.parentId ? ` (pai: ${z.parentId})` : ""}`,
@@ -421,16 +464,19 @@ export function toArchitectureMarkdown(
     }
   }
 
-  lines.push(
-    "## Como testar",
-    "",
-    "- Rodar Análise no Archia e conferir scorecard ≥ 8.0",
-    "- Usar presets de Simulação (load / journey / stress) no caminho crítico",
-    "- Validar failureBehavior (retry/DLQ/fallback) com testes de resiliência",
-    "",
-  );
+  // R9 — seção de comentários: só os não-resolvidos; autor é o prefixo
+  // pré-@ do e-mail (mesma regra da feature 8). Sem seção sem material.
+  const openComments = (options?.comments ?? []).filter((c) => !c.resolved);
+  if (openComments.length > 0) {
+    lines.push("## Comentários abertos", "");
+    for (const c of openComments) {
+      const author = c.author.includes("@") ? c.author.split("@")[0] : c.author;
+      lines.push(`- **${author}**: ${c.text}`);
+    }
+    lines.push("");
+  }
 
-  lines.push("---", "", "_Architecture Package · Archia / system-design-saas._", "");
+  lines.push("---", "", "_Architecture Package · Archia.", "");
   return lines.join("\n");
 }
 

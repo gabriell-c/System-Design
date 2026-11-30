@@ -39,6 +39,16 @@ test("exportToMermaid: 2 nodes 1 edge (string-contains)", async () => {
   assert.ok(out.includes("classDef critical"));
 });
 
+test("exportToMermaid: title comment line, default and empty (R12)", async () => {
+  const { exportToMermaid } = await import("./export-mermaid");
+  assert.ok(exportToMermaid(fixture().nodes, fixture().edges, "Meu Sistema").startsWith("%% Meu Sistema\n"));
+  assert.ok(
+    exportToMermaid(fixture().nodes, fixture().edges).startsWith("%% Architecture\n"),
+  );
+  // nome vazio → sem linha de título, output volta a começar do flowchart.
+  assert.ok(exportToMermaid(fixture().nodes, fixture().edges, "   ").startsWith("flowchart TB"));
+});
+
 test("exportToPlantuml: 2 nodes 1 edge (string-contains)", async () => {
   const { exportToPlantuml } = await import("./export-plantuml");
   const out = exportToPlantuml(fixture().nodes, fixture().edges, "Meu Sistema");
@@ -115,9 +125,35 @@ test("renderSvg: 2 nodes 1 edge (string-contains, DOM shim)", async () => {
   const { renderSvg } = await import("./export-svg");
   const out = renderSvg(fixture().nodes, fixture().edges, { title: "Meu Projeto" });
   assert.ok(out.startsWith("<svg"));
-  assert.ok(out.includes('viewBox="0 0 1600 900"'));
+  // R18 — viewBox ajustado aos bounds dos nós (fixture: x 0..520, y 0..88, pad 48).
+  assert.ok(out.includes('viewBox="-48 -48 616 184"'));
   assert.ok(out.includes(">API</text>"));
   assert.ok(out.includes(">DB</text>"));
   assert.ok(out.includes(">ARCH</text>"));
   assert.ok(out.includes(">Meu Projeto</text>"));
+});
+
+test("renderSvg: canvas vazio usa fallback 1600x900 (R18)", async () => {
+  installDomShim();
+  const { renderSvg } = await import("./export-svg");
+  const out = renderSvg([], [], { title: "Vazio" });
+  assert.ok(out.includes('viewBox="0 0 1600 900"'));
+});
+
+test("renderSvg: posição fora do 0..1600 sobrevive (fit-to-bounds, R18)", async () => {
+  installDomShim();
+  const { renderSvg } = await import("./export-svg");
+  const far: Node<CanvasNodeData>[] = [
+    {
+      id: "n1",
+      type: "arch",
+      position: { x: -500, y: -300 },
+      data: { kind: "arch", label: "API", config: {} },
+    },
+  ] as unknown as Node<CanvasNodeData>[];
+  const out = renderSvg(far, [], { title: "T" });
+  // bounds: x -500..-280, y -300..-212 → box (-548, -348, 316, 184).
+  assert.ok(out.includes('viewBox="-548 -348 316 184"'));
+  // nó translado para a origem do box (x = -500 + 548 = 48), sem clamping.
+  assert.ok(out.includes('x="48"'));
 });

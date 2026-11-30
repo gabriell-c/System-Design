@@ -39,6 +39,31 @@ test("parseImportPayload rejects corrupted checksum", async () => {
   );
 });
 
+test("legacy import without version/checksum is accepted (R2)", async () => {
+  const parsed = await parseImportPayload({
+    format: "system-design-saas.graph",
+    name: "Legacy",
+    nodes: [],
+    edges: [],
+  });
+  assert.equal(parsed.name, "Legacy");
+  assert.equal(parsed.version, 1);
+  assert.equal(parsed.checksum, undefined);
+});
+
+test("import with version 2 is rejected in pt-BR (R2)", async () => {
+  await assert.rejects(
+    () =>
+      parseImportPayload({
+        format: "system-design-saas.graph",
+        version: 2,
+        nodes: [],
+        edges: [],
+      }),
+    /Versão do export não suportada por esta versão do Archia\./,
+  );
+});
+
 test("toArchitectureMarkdown includes components, edges and NFRs", () => {
   const nodes = [
     {
