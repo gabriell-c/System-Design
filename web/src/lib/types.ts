@@ -926,6 +926,27 @@ export type LiveDocResult = {
   markdown: string;
   anchors: Record<string, string>;
   updated_at: string;
+  /**
+   * R5/R10 (plano docviva-iac) — campo ADITIVO no wire: nós com
+   * `piiSensitivity` truthy e != "none". Backend anterior (ou shape sem o
+   * campo) → ausente, tratar como 0 (`doc.pii_count ?? 0`).
+   */
+  pii_count?: number;
+};
+
+/**
+ * R10 (plano docviva-iac) — espelha `IacOut` de `GET /graphs/{id}/iac`:
+ * `files` é o TEXTO real do scaffold (HCL no tf: `main.tf` + `variables.tf`
+ * + `README-scaffold.md`; no cdk: `stack.ts`), `unmapped` lista os nós de
+ * catálogo fora do mapa curado, `notes` tem 1 linha por categoria e
+ * `warning` é a nota de honestidade (revisar antes de aplicar).
+ */
+export type IacResult = {
+  format: "tf" | "cdk";
+  files: Record<string, string>;
+  unmapped: Array<{ catalog_id: string; label: string }>;
+  notes: string[];
+  warning: string;
 };
 
 /**

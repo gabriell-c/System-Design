@@ -30,6 +30,7 @@ import { countPiiNodes } from "@/lib/pii";
 import { buildComponentsCsv } from "@/lib/export-components";
 import { api } from "@/lib/api";
 import { copyToClipboard } from "@/lib/clipboard";
+import type { IacResult } from "@/lib/types";
 import { isFilterActive, visibleEdges, visibleNodes } from "@/lib/canvas-filter";
 import { useGraphStore } from "@/lib/graph-store";
 import { useProjectStore } from "@/lib/project-store";
@@ -40,7 +41,16 @@ type Props = {
 };
 
 // R14 — formatos textuais que ganham "Copiar para a área de transferência".
-type CopyKind = "md" | "svg" | "drawio" | "plantuml" | "c4" | "mermaid";
+// R9 (plano docviva-iac) — + os dois formatos de scaffold IaC (via API).
+type CopyKind = "md" | "svg" | "drawio" | "plantuml" | "c4" | "mermaid" | "iac-tf" | "iac-cdk";
+
+// R9 (plano docviva-iac) — "Copiar IaC": um bloco por arquivo, com
+// separador de comentário no nome do arquivo.
+function buildIacCopy(res: IacResult): string {
+  return Object.entries(res.files)
+    .map(([f, c]) => `// ===== ${f} =====\n${c}`)
+    .join("\n\n");
+}
 
 export default function ExportMenu({ onDone }: Props) {
   const [open, setOpen] = useState(false);
@@ -104,7 +114,9 @@ export default function ExportMenu({ onDone }: Props) {
       | "c4"
       | "embed"
       | "package"
-      | "csv",
+      | "csv"
+      | "iac-tf"
+      | "iac-cdk",
   ) {
     // Export visual (PNG/PDF) reflete a seleção visível do canvas quando há
     // filtro ativo; os exports de dados (JSON/MD/SVG/…) continuam completos.
@@ -245,6 +257,31 @@ export default function ExportMenu({ onDone }: Props) {
           type: copied ? "success" : "error",
           text: copied ? "Snippet iframe copiado." : "Não foi possível copiar o snippet.",
         });
+      } else if (kind === "iac-tf" || kind === "iac-cdk") {
+        // R9 (plano docviva-iac) — scaffold de IaC do grafo SALVO. Baixa
+        // CADA arquivo de res.files; nome com barra criaria pasta no
+        // download do browser — usa `{base}-{arquivo}` (minusculizado:
+        // "README-scaffold.md" → "readme-scaffold.md"). O aviso PII do
+        // topo (R6) já cobre este run.
+        if (!graphId) throw new Error("Salve o diagrama antes de exportar a IaC.");
+        const res = await api.getGraphIac(graphId, kind === "iac-tf" ? "tf" : "cdk");
+        const fileCount = Object.keys(res.files).length;
+        for (const [filename, content] of Object.entries(res.files)) {
+          downloadText(`${base}-${filename.toLowerCase()}`, content, "text/plain;charset=utf-8");
+        }
+        pushUiNotice({ type: "success", text: `IaC exportada (${fileCount} arquivo(s)).` });
+        if (res.unmapped.length > 0) {
+          // R9/R6 — dois notices em sequência (single-notice): este info
+          // substitui o sucesso acima — documentado (mesmo pattern do
+          // aviso "diagrama não incluído" do PDF).
+          pushUiNotice({
+            type: "info",
+            text:
+              kind === "iac-cdk"
+                ? `${res.unmapped.length} recurso(s) não mapeado(s) para IaC — confira as notas na saída do stack.ts.`
+                : `${res.unmapped.length} recurso(s) não mapeado(s) para IaC — confira as notas no README-scaffold.`,
+          });
+        }
       }
       setOpen(false);
       onDone?.();
@@ -270,25 +307,42 @@ export default function ExportMenu({ onDone }: Props) {
       });
     }
     let text: string;
-    switch (kind) {
-      case "md":
-        text = toArchitectureMarkdown(name, nodes, edges, { context, nfr, analysis });
-        break;
-      case "svg":
-        text = renderSvg(nodes, edges, { title: name });
-        break;
-      case "drawio":
-        text = exportToDrawio(nodes, edges);
-        break;
-      case "plantuml":
-        text = exportToPlantuml(nodes, edges, name);
-        break;
-      case "c4":
-        text = exportToC4Plantuml(nodes, edges, name);
-        break;
-      case "mermaid":
-        text = exportToMermaid(nodes, edges, name);
-        break;
+    try {
+      switch (kind) {
+        case "md":
+          text = toArchitectureMarkdown(name, nodes, edges, { context, nfr, analysis });
+          break;
+        case "svg":
+          text = renderSvg(nodes, edges, { title: name });
+          break;
+        case "drawio":
+          text = exportToDrawio(nodes, edges);
+          break;
+        case "plantuml":
+          text = exportToPlantuml(nodes, edges, name);
+          break;
+        case "c4":
+          text = exportToC4Plantuml(nodes, edges, name);
+          break;
+        case "mermaid":
+          text = exportToMermaid(nodes, edges, name);
+          break;
+        case "iac-tf":
+        case "iac-cdk": {
+          // R9 — scaffold via API (grafo SALVO; 429 → ApiRateLimitError,
+          // mensagem crua no catch abaixo — mesmo tratamento do run()).
+          if (!graphId) throw new Error("Salve o diagrama antes de copiar a IaC.");
+          const res = await api.getGraphIac(graphId, kind === "iac-tf" ? "tf" : "cdk");
+          text = buildIacCopy(res);
+          break;
+        }
+      }
+    } catch (err) {
+      pushUiNotice({
+        type: "error",
+        text: err instanceof Error ? err.message : "Falha ao gerar IaC.",
+      });
+      return;
     }
     const copied = await copyToClipboard(text);
     pushUiNotice({
@@ -429,6 +483,22 @@ export default function ExportMenu({ onDone }: Props) {
             hint="Flowchart para README / Notion"
             onClick={() => void run("mermaid")}
           />
+          {/* R9 (plano docviva-iac) — scaffold de IaC do grafo SALVO
+              (desabilitado sem graphId). */}
+          <ExportItem
+            icon={<FileCode2 size={14} />}
+            label="IaC (Terraform)"
+            hint="Scaffold .tf / .ts — revisar antes de aplicar"
+            disabled={!graphId}
+            onClick={() => void run("iac-tf")}
+          />
+          <ExportItem
+            icon={<FileCode2 size={14} />}
+            label="IaC (CDK)"
+            hint="Scaffold stack.ts AWS"
+            disabled={!graphId}
+            onClick={() => void run("iac-cdk")}
+          />
           <p className="px-3 py-2 text-sm font-semibold uppercase tracking-wide text-[var(--muted)]">
             Copiar
           </p>
@@ -467,6 +537,21 @@ export default function ExportMenu({ onDone }: Props) {
             label="Copiar Mermaid"
             hint="Flowchart README / Notion"
             onClick={() => void runCopy("mermaid")}
+          />
+          {/* R9 (plano docviva-iac) — copiar o scaffold via API do grafo
+              SALVO (erro toast quando não salvo; aviso PII do topo
+              cobre estes itens). */}
+          <ExportItem
+            icon={<FileCode2 size={14} />}
+            label="IaC Terraform"
+            hint="Scaffold .tf — revisar antes de aplicar"
+            onClick={() => void runCopy("iac-tf")}
+          />
+          <ExportItem
+            icon={<FileCode2 size={14} />}
+            label="IaC CDK"
+            hint="Scaffold stack.ts AWS"
+            onClick={() => void runCopy("iac-cdk")}
           />
         </div>
       )}

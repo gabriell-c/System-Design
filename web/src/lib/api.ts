@@ -485,6 +485,14 @@ export const api = {
     }),
   liveDoc: (graphId: string) =>
     request<import("./types").LiveDocResult>(`/api/v1/graphs/${graphId}/doc`),
+  /**
+   * R10 (plano docviva-iac) — scaffold de IaC do grafo SALVO
+   * (GET /graphs/{id}/iac?format=tf|cdk). 429 → ApiRateLimitError, mesmo
+   * tratamento de costEstimate/threatAnalysis; 422 pt-BR p/ formato
+   * inválido cai no `throw new Error(detail)` comum.
+   */
+  getGraphIac: (graphId: string, format: "tf" | "cdk") =>
+    request<import("./types").IacResult>(`/api/v1/graphs/${graphId}/iac?format=${format}`),
   networkPolicy: (graphId: string, signal?: AbortSignal) =>
     request<import("./types").NetworkPolicyResult>(
       `/api/v1/graphs/${graphId}/network-policy`,
