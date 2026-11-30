@@ -79,7 +79,12 @@ def get_embed_svg(
     theme: str = Query(default="light", pattern="^(light|dark)$"),
     db: Session = Depends(get_db),
 ) -> Response:
-    """Return live SVG of the diagram (Notion/Confluence-friendly)."""
+    """SVG ao vivo do diagrama (Notion/Confluence-friendly).
+
+    R4 — ``Cache-Control: no-store``: o SVG carrega dados de usuário (rótulos,
+    notas, PII possível) — cache público (browser/CDN) não é aceito. As rotas
+    JSON e token deste módulo não definem header de cache (FastAPI não injeta).
+    """
     graph = _load_embed_graph(db, graph_id)
     nodes = _parse_json_list(graph.nodes_json)
     edges = _parse_json_list(graph.edges_json)
@@ -88,7 +93,7 @@ def get_embed_svg(
         content=svg,
         media_type="image/svg+xml; charset=utf-8",
         headers={
-            "Cache-Control": "public, max-age=60",
+            "Cache-Control": "no-store",
             "Content-Disposition": f'inline; filename="archia-{graph_id[:8]}.svg"',
         },
     )

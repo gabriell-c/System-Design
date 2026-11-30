@@ -78,6 +78,44 @@ def test_embed_orphan_graph_is_denied(client, anonymous_client):
     assert anonymous_client.get(f"/api/v1/embed/{graph['id']}").status_code == 403
 
 
+def test_embed_svg_header_is_no_store(client, anonymous_client):
+    """R4 — SVG de embed carrega dados de usuário: no-store, nunca public/CDN."""
+    proj = client.post(
+        "/api/v1/projects",
+        json={"name": "Embed SVG", "is_public": True},
+    ).json()
+    diagrams = client.get(f"/api/v1/projects/{proj['id']}/diagrams").json()
+    gid = diagrams[0]["id"]
+    resp = anonymous_client.get(f"/api/v1/embed/{gid}/svg", params={"theme": "dark"})
+    assert resp.status_code == 200
+    cache = resp.headers.get("Cache-Control", "")
+    assert "no-store" in cache
+    assert "public" not in cache
+
+
+def test_embed_svg_dark_palette_aligns_to_client_export():
+    """R5 — paleta dark do renderer de embed: constantes alinhadas ao client."""
+    from app.services.embed_svg import (
+        DARK_BACKGROUND,
+        DARK_EDGE_STROKE,
+        DARK_FILL,
+        DARK_LABEL,
+        render_embed_svg,
+    )
+
+    # Travas de alinhamento com web/src/lib/export-svg.ts (fill dark do client).
+    assert DARK_FILL == "#121821"
+    assert DARK_BACKGROUND == "#070b10"
+    nodes = [
+        {"id": "a", "position": {"x": 0, "y": 0}, "data": {"kind": "backend", "label": "API"}},
+        {"id": "b", "position": {"x": 300, "y": 0}, "data": {"kind": "database", "label": "DB"}},
+    ]
+    edges = [{"id": "e1", "source": "a", "target": "b"}]
+    svg = render_embed_svg(nodes, edges, theme="dark")
+    for value in (DARK_BACKGROUND, DARK_FILL, DARK_EDGE_STROKE, DARK_LABEL):
+        assert value in svg
+
+
 def test_auto_init_returns_existing_primary(client):
     proj = client.post("/api/v1/projects", json={"name": "With Diagrams"}).json()
     diagrams = client.get(f"/api/v1/projects/{proj['id']}/diagrams").json()

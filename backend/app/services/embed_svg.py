@@ -1,4 +1,16 @@
-"""Server-side SVG renderer for live embeds (P3.2.2)."""
+"""Server-side SVG renderer for live embeds (P3.2.2).
+
+Render SEMPLIFICADO do diagrama — difere de propósito do export client-side
+(web/src/lib/export-svg.ts, fit-to-bounds c/ excalidraw ausente nos dois).
+Single source of truth p/ SVG = roadmap; por ora, as duas superfícies são
+independentes e documentadas.
+
+Paleta: o tema dark é alinhado às constantes do export client-side
+(web/src/lib/export-svg.ts — background/fill/stroke/label); o tema light é
+mantido como estava. Diferença estrutural documentada: aqui cada kind tem um
+acento de borda próprio (`_KIND_BORDER`), enquanto o client-side usa stroke
+único.
+"""
 
 from __future__ import annotations
 
@@ -7,17 +19,34 @@ from typing import Any, Literal
 NODE_WIDTH = 210
 NODE_HEIGHT = 80
 
-_COLORS: dict[str, dict[str, str]] = {
-    "backend": {"bg": "#1e293b", "border": "#3b82f6", "text": "#e2e8f0"},
-    "frontend": {"bg": "#1e293b", "border": "#8b5cf6", "text": "#e2e8f0"},
-    "database": {"bg": "#1e293b", "border": "#10b981", "text": "#e2e8f0"},
-    "cloud": {"bg": "#1e293b", "border": "#f59e0b", "text": "#e2e8f0"},
-    "identity": {"bg": "#1e293b", "border": "#ef4444", "text": "#e2e8f0"},
-    "observability": {"bg": "#1e293b", "border": "#06b6d4", "text": "#e2e8f0"},
-    "integration": {"bg": "#1e293b", "border": "#a855f7", "text": "#e2e8f0"},
-    "security": {"bg": "#1e293b", "border": "#f43f5e", "text": "#e2e8f0"},
-    "deploy": {"bg": "#1e293b", "border": "#22c55e", "text": "#e2e8f0"},
-    "zone": {"bg": "transparent", "border": "#475569", "text": "#94a3b8"},
+# Paleta por tema (R5) — valores dark alinhados a web/src/lib/export-svg.ts.
+LIGHT_BACKGROUND = "#f8fafc"
+LIGHT_FILL = "#ffffff"
+LIGHT_EDGE_STROKE = "#94a3b8"
+LIGHT_LABEL = "#1e293b"
+LIGHT_SUB = "#64748b"
+
+DARK_BACKGROUND = "#070b10"
+DARK_FILL = "#121821"
+DARK_EDGE_STROKE = "#334155"
+DARK_LABEL = "#f1f5f9"
+DARK_SUB = "#94a3b8"
+
+# Zona de agrupamento: sem fundo (apenas acento de borda), nos dois temas.
+ZONE_FILL = "transparent"
+
+# Acento de borda por kind (diferença estrutural documentada no module docstring).
+_KIND_BORDER: dict[str, str] = {
+    "backend": "#3b82f6",
+    "frontend": "#8b5cf6",
+    "database": "#10b981",
+    "cloud": "#f59e0b",
+    "identity": "#ef4444",
+    "observability": "#06b6d4",
+    "integration": "#a855f7",
+    "security": "#f43f5e",
+    "deploy": "#22c55e",
+    "zone": "#475569",
 }
 
 
@@ -59,10 +88,11 @@ def render_embed_svg(
     width: int = 1200,
     height: int = 800,
 ) -> str:
+    """Renderiza o SVG simplificado (nós + arestas) para o embed ao vivo."""
     is_light = theme == "light"
     if not nodes:
-        bg = "#f8fafc" if is_light else "#0f172a"
-        fg = "#64748b" if is_light else "#94a3b8"
+        bg = LIGHT_BACKGROUND if is_light else DARK_BACKGROUND
+        fg = LIGHT_SUB if is_light else DARK_SUB
         return (
             f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">'
             f'<rect width="100%" height="100%" fill="{bg}"/>'
@@ -85,11 +115,13 @@ def render_embed_svg(
     svg_w = max(width, int(max_x - min_x + padding * 2))
     svg_h = max(height, int(max_y - min_y + padding * 2))
 
-    bg = "#f8fafc" if is_light else "#0f172a"
-    edge_stroke = "#94a3b8" if is_light else "#475569"
+    bg = LIGHT_BACKGROUND if is_light else DARK_BACKGROUND
+    edge_stroke = LIGHT_EDGE_STROKE if is_light else DARK_EDGE_STROKE
     parts: list[str] = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{svg_w}" height="{svg_h}" '
-        f'viewBox="0 0 {svg_w} {svg_h}">',
+        (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{svg_w}" height="{svg_h}" '
+            f'viewBox="0 0 {svg_w} {svg_h}">'
+        ),
         f'<rect width="{svg_w}" height="{svg_h}" fill="{bg}"/>',
     ]
 
@@ -111,23 +143,23 @@ def render_embed_svg(
 
     for node in nodes:
         kind = _kind_of(node)
-        colors = _COLORS.get(kind, _COLORS["backend"])
+        border = _KIND_BORDER.get(kind, _KIND_BORDER["backend"])
         x = float(node.get("position", {}).get("x", 0)) + padding - min_x
         y = float(node.get("position", {}).get("y", 0)) + padding - min_y
         w = float(node.get("width") or NODE_WIDTH)
         h = float(node.get("height") or NODE_HEIGHT)
-        fill = "#ffffff" if is_light and colors["bg"] == "#1e293b" else colors["bg"]
-        label_fill = "#1e293b" if is_light else "#f1f5f9"
-        sub_fill = "#64748b" if is_light else "#94a3b8"
+        fill = ZONE_FILL if kind == "zone" else (LIGHT_FILL if is_light else DARK_FILL)
+        label_fill = LIGHT_LABEL if is_light else DARK_LABEL
+        sub_fill = LIGHT_SUB if is_light else DARK_SUB
         label = _esc(_label_of(node))
         sub = _esc(_sub_of(node))
         parts.append(f'<g transform="translate({x}, {y})">')
         parts.append(
             f'<rect width="{w}" height="{h}" rx="8" fill="{fill}" '
-            f'stroke="{colors["border"]}" stroke-width="1.5"/>'
+            f'stroke="{border}" stroke-width="1.5"/>'
         )
         parts.append(
-            f'<circle cx="24" cy="{h / 2}" r="12" fill="{colors["border"]}" fill-opacity="0.2"/>'
+            f'<circle cx="24" cy="{h / 2}" r="12" fill="{border}" fill-opacity="0.2"/>'
         )
         parts.append(
             f'<text x="48" y="{h / 2 - 6}" fill="{label_fill}" font-size="12" '
