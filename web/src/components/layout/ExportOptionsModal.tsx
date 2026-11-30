@@ -146,7 +146,7 @@ export default function ExportOptionsModal({ open, onClose, initialFormat = "png
           Opções de exportação
         </h2>
         <p className="mt-1 text-sm text-[var(--muted)]">
-          Ajuste formato, margem, resolução e title block.
+          Ajuste margem, resolução e title block (formatos visuais: PNG/PDF).
         </p>
 
         <div className="mt-4 space-y-3">
@@ -164,6 +164,10 @@ export default function ExportOptionsModal({ open, onClose, initialFormat = "png
               <option value="md">Markdown</option>
             </select>
           </label>
+          <p className="text-xs text-[var(--muted)]">
+            Formatos textuais (Draw.io, PlantUML, C4, Mermaid, CSV) não têm
+            opções — use o menu Exportar.
+          </p>
 
           {(opts.format === "png" || opts.format === "pdf") && (
             <>

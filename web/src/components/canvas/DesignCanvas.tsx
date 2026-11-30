@@ -42,6 +42,7 @@ import Toolbar from "@/components/ui/Toolbar";
 import { findContainerAtPoint, isContainerNode } from "@/lib/blocks";
 import { KIND_META } from "@/lib/catalog";
 import { useGraphStore } from "@/lib/graph-store";
+import { guardImport } from "@/lib/import-guard";
 import { ensureHistoryPersistence } from "@/lib/history-store";
 import { computeSnap, type GuideLine } from "@/lib/snap";
 import type { NodeKind, SwimlaneKind, ZoneKind } from "@/lib/types";
@@ -436,6 +437,14 @@ function CanvasInner() {
             try {
               const { parseImportPayload } = await import("@/lib/export");
               const parsed = await parseImportPayload(JSON.parse(await file.text()));
+              // R3 — import é destrutivo: se o canvas tem alterações não
+              // salvas, confirmar antes de substituir (aborta se cancelar).
+              const st = useGraphStore.getState();
+              const proceed = await guardImport(
+                { dirty: st.dirty, saveStatus: st.saveStatus },
+                file.name,
+              );
+              if (!proceed) return;
               loadSnapshot(
                 parsed.name,
                 parsed.nodes,

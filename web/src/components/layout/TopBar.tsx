@@ -31,8 +31,9 @@ import { api, ApiConflictError } from "@/lib/api";
 import { copyToClipboard } from "@/lib/clipboard";
 import { parseImportPayload } from "@/lib/export";
 import { useGraphStore } from "@/lib/graph-store";
+import { guardImport } from "@/lib/import-guard";
+import { countPiiNodes } from "@/lib/pii";
 import { ARCHITECTURE_VIEWS, type ArchitectureView } from "@/lib/architecture-view";
-import { isArchData } from "@/lib/types";
 
 type Props = {
   onAnalyze: () => void;
@@ -492,14 +493,11 @@ export default function TopBar({ onAnalyze, onToggleFocus, focusMode, hideAnalys
                     void (async () => {
                       if (!graphId) return;
                       try {
-                        // R12 — aviso PII ANTES de copiar o link: a URL somente
-                        // leitura expõe o diagrama inteiro a quem a tiver.
-                        const piiCount = nodes.filter(
-                          (n) =>
-                            isArchData(n.data) &&
-                            n.data.piiSensitivity != null &&
-                            n.data.piiSensitivity !== "none",
-                        ).length;
+                        // R12/R6 — aviso PII ANTES de copiar o link: a URL
+                        // somente leitura expõe o diagrama inteiro a quem a
+                        // tiver. countPiiNodes é a regra compartilhada
+                        // (feature 8) em lib/pii.ts.
+                        const piiCount = countPiiNodes(nodes);
                         if (piiCount > 0) {
                           pushUiNotice({
                             type: "info",
@@ -575,6 +573,14 @@ export default function TopBar({ onAnalyze, onToggleFocus, focusMode, hideAnalys
             if (!file) return;
             try {
               const parsed = await parseImportPayload(JSON.parse(await file.text()));
+              // R3 — import é destrutivo: se o canvas tem alterações não
+              // salvas, confirmar antes de substituir (aborta se cancelar).
+              const st = useGraphStore.getState();
+              const proceed = await guardImport(
+                { dirty: st.dirty, saveStatus: st.saveStatus },
+                file.name,
+              );
+              if (!proceed) return;
               loadSnapshot(parsed.name, parsed.nodes, parsed.edges, parsed.analysis, parsed.context, parsed.nfr);
               pushUiNotice({ type: "success", text: "Arquitetura importada." });
             } catch (err) {

@@ -16,22 +16,31 @@ import {
   toArchitectureMarkdown,
   toExportPayload,
 } from "@/lib/export";
-import { exportArchitecturePdf, exportArchitecturePng } from "@/lib/export-canvas";
+import {
+  exportArchitecturePdf,
+  exportArchitecturePng,
+  toArchitecturePackageSingleFile,
+} from "@/lib/export-canvas";
 import { exportToDrawio } from "@/lib/export-drawio";
 import { exportToPlantuml } from "@/lib/export-plantuml";
 import { exportToMermaid } from "@/lib/export-mermaid";
 import { exportToC4Plantuml } from "@/lib/export-c4-plantuml";
-import { prepareCleanExport } from "@/lib/export-quality";
 import { downloadSvg, renderSvg } from "@/lib/export-svg";
+import { countPiiNodes } from "@/lib/pii";
+import { buildComponentsCsv } from "@/lib/export-components";
 import { api } from "@/lib/api";
 import { copyToClipboard } from "@/lib/clipboard";
 import { isFilterActive, visibleEdges, visibleNodes } from "@/lib/canvas-filter";
 import { useGraphStore } from "@/lib/graph-store";
+import { useProjectStore } from "@/lib/project-store";
 import ExportOptionsModal from "@/components/layout/ExportOptionsModal";
 
 type Props = {
   onDone?: () => void;
 };
+
+// R14 — formatos textuais que ganham "Copiar para a área de transferência".
+type CopyKind = "md" | "svg" | "drawio" | "plantuml" | "c4" | "mermaid";
 
 export default function ExportMenu({ onDone }: Props) {
   const [open, setOpen] = useState(false);
@@ -50,6 +59,12 @@ export default function ExportMenu({ onDone }: Props) {
   const graphId = useGraphStore((s) => s.graphId);
   const pushUiNotice = useGraphStore((s) => s.pushUiNotice);
 
+  // R17 — reachabilidade de `is_public` via project store.
+  const projects = useProjectStore((s) => s.projects);
+  const activeProjectId = useProjectStore((s) => s.activeProjectId);
+  const activeProject = projects.find((p) => p.id === activeProjectId);
+  const projectIsPrivate = activeProject?.is_public === false;
+
   useEffect(() => {
     function onDoc(e: MouseEvent) {
       if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
@@ -60,8 +75,36 @@ export default function ExportMenu({ onDone }: Props) {
 
   const base = slugifyFilename(name);
 
+  // R8/R9 — comentários abertos p/ a seção do pacote (best-effort: sem
+  // graphId ou em falha da API → pacote segue sem a seção, sem crash).
+  async function fetchOpenComments() {
+    if (!graphId) return [];
+    try {
+      const rows = await api.listComments(graphId, 50);
+      return rows.items
+        .filter((c) => !c.resolved)
+        .map((c) => ({ author: c.author, text: c.text }));
+    } catch {
+      return [];
+    }
+  }
+
   async function run(
-    kind: "json" | "md" | "png" | "png-clean" | "png-board" | "pdf" | "svg" | "drawio" | "plantuml" | "mermaid" | "c4" | "embed",
+    kind:
+      | "json"
+      | "md"
+      | "png"
+      | "png-clean"
+      | "png-board"
+      | "pdf"
+      | "svg"
+      | "drawio"
+      | "plantuml"
+      | "mermaid"
+      | "c4"
+      | "embed"
+      | "package"
+      | "csv",
   ) {
     // Export visual (PNG/PDF) reflete a seleção visível do canvas quando há
     // filtro ativo; os exports de dados (JSON/MD/SVG/…) continuam completos.
@@ -69,6 +112,17 @@ export default function ExportMenu({ onDone }: Props) {
     const vNodes = visibleNodes(nodes, canvasFilter, ownerTeam);
     const vEdges = visibleEdges(edges, nodes, canvasFilter, ownerTeam);
     const filterNote = filterActive ? " (filtro ativo)" : "";
+    // R6 — aviso PII ANTES de prosseguir. countPiiNodes é a regra
+    // compartilhada da feature 8 (piiSensitivity !== "none"). O store é
+    // single-notice: o toast de sucesso subsequente substitui este info —
+    // aceito e documentado.
+    const piiCount = countPiiNodes(nodes);
+    if (piiCount > 0) {
+      pushUiNotice({
+        type: "info",
+        text: `O artefato contém ${piiCount} dado(s) PII marcado(s) — revise antes de compartilhar.`,
+      });
+    }
     try {
       if (kind === "json") {
         downloadJson(
@@ -80,6 +134,26 @@ export default function ExportMenu({ onDone }: Props) {
         const md = toArchitectureMarkdown(name, nodes, edges, { context, nfr, analysis });
         downloadText(`${base}.architecture-package.md`, md, "text/markdown;charset=utf-8");
         pushUiNotice({ type: "success", text: "Architecture Package (Markdown) exportado." });
+      } else if (kind === "package") {
+        // R8 — pacote único: .md com o diagrama (PNG board-ready embutido)
+        // + seção de comentários abertos. Usa os nós filtrados (vNodes).
+        const comments = await fetchOpenComments();
+        const { markdown, kb } = await toArchitecturePackageSingleFile(name, vNodes, vEdges, {
+          context,
+          nfr,
+          analysis,
+          comments,
+        });
+        downloadText(`${base}.architecture-package.md`, markdown, "text/markdown;charset=utf-8");
+        pushUiNotice({
+          type: "success",
+          text: `Pacote único (.md c/ diagrama) exportado (${kb} KB).`,
+        });
+      } else if (kind === "csv") {
+        // R15 — espelho em planilha: export de dados → nós COMPLETOS
+        // (não filtrados), mesmo com filtro ativo.
+        downloadText(`${base}-componentes.csv`, buildComponentsCsv(nodes, edges), "text/csv;charset=utf-8");
+        pushUiNotice({ type: "success", text: "CSV de componentes exportado." });
       } else if (kind === "png") {
         setBusy("png");
         await exportArchitecturePng(`${base}.png`, vNodes, {
@@ -89,7 +163,9 @@ export default function ExportMenu({ onDone }: Props) {
         pushUiNotice({ type: "success", text: `Imagem PNG exportada${filterNote}.` });
       } else if (kind === "png-clean") {
         setBusy("png");
-        prepareCleanExport(vNodes, { hideChrome: true });
+        // R11 — prepareCleanExport era um call morto (retorno descartado) e
+        // foi removido de lib/export-quality; a limpeza real é o
+        // exportArchitecturePng com boardReady:false.
         await exportArchitecturePng(`${base}-clean.png`, vNodes, { boardReady: false });
         pushUiNotice({ type: "success", text: `PNG sem chrome exportado${filterNote}.` });
       } else if (kind === "png-board") {
@@ -108,7 +184,9 @@ export default function ExportMenu({ onDone }: Props) {
         pushUiNotice({ type: "success", text: `PNG board-ready (title block + legenda) exportado${filterNote}.` });
       } else if (kind === "pdf") {
         setBusy("pdf");
-        await exportArchitecturePdf(name, vNodes, vEdges, {
+        // R13 — exportArchitecturePdf agora reporta se o diagrama foi
+        // capturado. Se não, avisa que o PDF saiu só com o texto.
+        const { diagramIncluded } = await exportArchitecturePdf(name, vNodes, vEdges, {
           context,
           nfr,
           analysis,
@@ -119,6 +197,14 @@ export default function ExportMenu({ onDone }: Props) {
           type: "success",
           text: `PDF: escolha "Salvar como PDF" na impressão${filterNote}.`,
         });
+        if (!diagramIncluded && nodes.length > 0) {
+          // Dois notices em sequência (single-notice): este info substitui o
+          // sucesso acima — documentado.
+          pushUiNotice({
+            type: "info",
+            text: "Diagrama não pôde ser incluído (falha de captura) — o PDF saiu só com o texto.",
+          });
+        }
       } else if (kind === "svg") {
         const svg = renderSvg(nodes, edges, { title: name });
         downloadSvg(svg, `${base}.svg`);
@@ -141,7 +227,19 @@ export default function ExportMenu({ onDone }: Props) {
         pushUiNotice({ type: "success", text: "C4-PlantUML exportado." });
       } else if (kind === "embed") {
         if (!graphId) throw new Error("Salve o diagrama antes de gerar embed.");
-        const token = await api.getEmbedToken(graphId);
+        let token: { iframe_snippet: string };
+        try {
+          token = await api.getEmbedToken(graphId);
+        } catch (err) {
+          // R17 — 403: projeto privado não expõe embed.
+          const msg = err instanceof Error ? err.message : "Falha ao gerar embed.";
+          const isForbidden = /403|public|forbidden/i.test(msg);
+          throw new Error(
+            isForbidden
+              ? "Embed indisponível: projeto precisa ser público."
+              : msg,
+          );
+        }
         const copied = await copyToClipboard(token.iframe_snippet);
         pushUiNotice({
           type: copied ? "success" : "error",
@@ -160,6 +258,49 @@ export default function ExportMenu({ onDone }: Props) {
     }
   }
 
+  // R14 — "Copiar" para os textuais: constrói a MESMA string do caminho de
+  // download (mesmas funções, mesmos nós) e copia para a área de
+  // transferência.
+  async function runCopy(kind: CopyKind) {
+    const piiCount = countPiiNodes(nodes);
+    if (piiCount > 0) {
+      pushUiNotice({
+        type: "info",
+        text: `O artefato contém ${piiCount} dado(s) PII marcado(s) — revise antes de compartilhar.`,
+      });
+    }
+    let text: string;
+    switch (kind) {
+      case "md":
+        text = toArchitectureMarkdown(name, nodes, edges, { context, nfr, analysis });
+        break;
+      case "svg":
+        text = renderSvg(nodes, edges, { title: name });
+        break;
+      case "drawio":
+        text = exportToDrawio(nodes, edges);
+        break;
+      case "plantuml":
+        text = exportToPlantuml(nodes, edges, name);
+        break;
+      case "c4":
+        text = exportToC4Plantuml(nodes, edges, name);
+        break;
+      case "mermaid":
+        text = exportToMermaid(nodes, edges, name);
+        break;
+    }
+    const copied = await copyToClipboard(text);
+    pushUiNotice({
+      type: copied ? "success" : "error",
+      text: copied
+        ? "Copiado para a área de transferência."
+        : "Não foi possível copiar para a área de transferência.",
+    });
+    setOpen(false);
+    onDone?.();
+  }
+
   return (
     <>
     <div className="relative" ref={ref}>
@@ -170,7 +311,7 @@ export default function ExportMenu({ onDone }: Props) {
         aria-haspopup="menu"
         disabled={busy != null}
         onClick={() => setOpen((v) => !v)}
-        title="Exportar arquitetura (JSON, PNG, Markdown, PDF)"
+        title="Exportar arquitetura (12 formatos — JSON, PNG, PDF, SVG, Draw.io, PlantUML, Mermaid, C4, CSV, embed)"
         aria-label="Exportar"
       >
         {busy ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
@@ -184,6 +325,11 @@ export default function ExportMenu({ onDone }: Props) {
           <p className="px-3 py-2 text-sm font-semibold uppercase tracking-wide text-[var(--muted)]">
             Baixar arquitetura
           </p>
+          {isFilterActive(canvasFilter) && (
+            <p className="px-3 pb-1 text-xs text-[var(--muted)]">
+              Filtro ativo: exports de dados incluem itens ocultos.
+            </p>
+          )}
           <ExportItem
             icon={<FileImage size={14} />}
             label="Opções avançadas…"
@@ -198,6 +344,12 @@ export default function ExportMenu({ onDone }: Props) {
             label="JSON"
             hint="Reimportável no editor"
             onClick={() => void run("json")}
+          />
+          <ExportItem
+            icon={<FileText size={14} />}
+            label="CSV de componentes"
+            hint="Espelho em planilha"
+            onClick={() => void run("csv")}
           />
           <ExportItem
             icon={<FileImage size={14} />}
@@ -225,6 +377,12 @@ export default function ExportMenu({ onDone }: Props) {
             label="Markdown"
             hint="Doc para README / PR"
             onClick={() => void run("md")}
+          />
+          <ExportItem
+            icon={<FileText size={14} />}
+            label="Pacote único (.md c/ diagrama)"
+            hint="MD embutindo diagrama + comentários abertos"
+            onClick={() => void run("package")}
           />
           <ExportItem
             icon={<Download size={14} />}
@@ -261,8 +419,8 @@ export default function ExportMenu({ onDone }: Props) {
           <ExportItem
             icon={<FileCode2 size={14} />}
             label="Embed iframe"
-            hint="Copia snippet read-only"
-            disabled={!graphId}
+            hint={projectIsPrivate ? "Projeto precisa ser público" : "Copia snippet read-only"}
+            disabled={!graphId || projectIsPrivate}
             onClick={() => void run("embed")}
           />
           <ExportItem
@@ -270,6 +428,45 @@ export default function ExportMenu({ onDone }: Props) {
             label="Mermaid"
             hint="Flowchart para README / Notion"
             onClick={() => void run("mermaid")}
+          />
+          <p className="px-3 py-2 text-sm font-semibold uppercase tracking-wide text-[var(--muted)]">
+            Copiar
+          </p>
+          <ExportItem
+            icon={<FileCode2 size={14} />}
+            label="Copiar Markdown"
+            hint="Doc para README / PR"
+            onClick={() => void runCopy("md")}
+          />
+          <ExportItem
+            icon={<FileCode2 size={14} />}
+            label="Copiar SVG"
+            hint="Vetor editável"
+            onClick={() => void runCopy("svg")}
+          />
+          <ExportItem
+            icon={<FileCode2 size={14} />}
+            label="Copiar Draw.io"
+            hint="XML para o draw.io"
+            onClick={() => void runCopy("drawio")}
+          />
+          <ExportItem
+            icon={<FileCode2 size={14} />}
+            label="Copiar PlantUML"
+            hint="Sequência / componentes"
+            onClick={() => void runCopy("plantuml")}
+          />
+          <ExportItem
+            icon={<FileCode2 size={14} />}
+            label="Copiar C4-PlantUML"
+            hint="C4 Container"
+            onClick={() => void runCopy("c4")}
+          />
+          <ExportItem
+            icon={<FileCode2 size={14} />}
+            label="Copiar Mermaid"
+            hint="Flowchart README / Notion"
+            onClick={() => void runCopy("mermaid")}
           />
         </div>
       )}
