@@ -100,7 +100,12 @@ def embed_token(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict:
-    """Return embed URL snippet — requires auth; graph must be on a public project."""
+    """Return embed URL snippet — requires auth; graph must be on a public project.
+
+    R10 — Qualquer usuário autenticado pode emitir o snippet de um grafo de
+    PROJETO PÚBLICO (sem ownership — comportamento de propósito: o controle é
+    o `is_public` do projeto, ver `_assert_embed_allowed`).
+    """
     graph = _load_embed_graph(db, graph_id)
     _ = current_user
     base = "/embed"

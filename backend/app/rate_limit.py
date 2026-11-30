@@ -100,6 +100,18 @@ def rate_limit_recover_confirm_ip(request: Request) -> None:
     _rate_limit(f"recover_confirm:{ip}", max_attempts=3, window_seconds=900)
 
 
+def rate_limit_share(request: Request) -> None:
+    """Rate limit: 30 shared-graph GETs per 60 seconds per IP (R10).
+
+    Endpoint público (GET /api/v1/share/{token}) não tem chave de usuário —
+    bucket só por IP (`share:{ip}`, mesmo padrão de `rate_limit_recover_ip`):
+    exaurir o limite de share não afeta auth/recovery (buckets separados).
+    O 429 já carrega `Retry-After: 60` do `_rate_limit` compartilhado.
+    """
+    ip = request.client.host if request.client else "unknown"
+    _rate_limit(f"share:{ip}", max_attempts=30, window_seconds=60)
+
+
 def rate_limit_analyze(request: Request, user_key: str) -> None:
     """Rate limit: 10 analysis requests per 60 seconds per IP+user.
 

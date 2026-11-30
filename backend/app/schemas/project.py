@@ -51,9 +51,3 @@ class ProjectOut(BaseModel):
     diagram_count: int = 0
     node_count: int = 0
     diagrams: list[dict] = Field(default_factory=list)
-
-
-class ShareUrlOut(BaseModel):
-    share_url: str
-    share_token: str
-    is_public: bool

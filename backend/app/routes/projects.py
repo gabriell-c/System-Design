@@ -1,9 +1,8 @@
-"""Projects API — CRUD, archive, pin, share URL, ACL e subsystems."""
+"""Projects API — CRUD, archive, pin, ACL e subsystems."""
 
 from __future__ import annotations
 
 import json
-import secrets
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
@@ -23,7 +22,6 @@ from app.schemas.project import (
     ProjectCreate,
     ProjectOut,
     ProjectUpdate,
-    ShareUrlOut,
 )
 from app.services.subsystems import get_subsystem, prefix_graph
 from app.services.subsystems import list_subsystems as catalog_subsystems
@@ -199,7 +197,10 @@ def create_project(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> ProjectOut:
-    share_token = secrets.token_urlsafe(24) if body.is_public else None
+    # R11 — share de PROJETO é feature morta: o backend nunca mais grava
+    # `project.share_token` (a coluna fica no modelo, inofensiva). O share
+    # ativo é o do GRAFO (`graph.share_token` em routes/share.py);
+    # `is_public` continua alimentando o default-deny do embed (embed.py).
     project_kind = body.project_kind if body.project_kind in ("architecture", "free") else "architecture"
     project = Project(
         id=new_uuid(),
@@ -209,7 +210,6 @@ def create_project(
         nfr_json=body.nfr_json or "{}",
         is_public=body.is_public,
         project_kind=project_kind,
-        share_token=share_token,
         archived=False,
         pinned=False,
         owner_id=current_user.id,  # P1.2 — owner do registro é o criador
@@ -294,11 +294,9 @@ def update_project(
     if "nfr_json" in data and data["nfr_json"] is not None:
         project.nfr_json = data["nfr_json"]
     if "is_public" in data and data["is_public"] is not None:
+        # R11 — só alterna a flag; sem mint/limpeza de share_token (feature
+        # morta — ver comentário em create_project acima).
         project.is_public = data["is_public"]
-        if project.is_public and not project.share_token:
-            project.share_token = secrets.token_urlsafe(24)
-        if not project.is_public:
-            project.share_token = None
     if "pinned" in data and data["pinned"] is not None:
         project.pinned = data["pinned"]
     if "archived" in data and data["archived"] is not None:
@@ -348,26 +346,6 @@ def toggle_pin(
     project.pinned = not bool(project.pinned)
     db.commit()
     return _to_out(_eager_project(db, project.id))
-
-
-@router.get("/{project_id}/share-url", response_model=ShareUrlOut)
-def get_share_url(
-    project_id: str,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-) -> ShareUrlOut:
-    project = get_project_or_404(db, current_user, project_id)
-    if not project.is_public:
-        raise HTTPException(status_code=400, detail="Project is private; enable is_public first")
-    if not project.share_token:
-        project.share_token = secrets.token_urlsafe(24)
-        db.commit()
-        db.refresh(project)
-    return ShareUrlOut(
-        share_url=f"/share/{project.share_token}",
-        share_token=project.share_token or "",
-        is_public=True,
-    )
 
 
 @router.get("/{project_id}/diagrams", response_model=list[GraphOut])
