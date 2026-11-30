@@ -370,8 +370,10 @@ class CostEstimateOut(BaseModel):
 
 class LiveDocOut(BaseModel):
     """GET /graphs/{id}/doc. `anchors` é mapa node_id -> âncora
-    (ex.: 'node-api')."""
+    (ex.: 'node-api'). `pii_count` (aditivo — front antigo ignora):
+    nós com `piiSensitivity` truthy e != "none"."""
 
     markdown: str
     anchors: dict[str, str] = Field(default_factory=dict)
     updated_at: str = ""
+    pii_count: int = 0

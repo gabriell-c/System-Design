@@ -197,6 +197,29 @@ def rate_limit_governance(request: Request, user_key: str) -> None:
     _rate_limit(f"governance:{ip}:{user_key}", max_attempts=30, window_seconds=60)
 
 
+def rate_limit_wiki(request: Request, user_key: str) -> None:
+    """Rate limit: 60 wiki GETs per 60 seconds per IP+user (R6).
+
+    Wiki viva (GET /graphs/{id}/doc) é barata e idempotente — mesmo teto
+    do threat/custo (60/60s), em bucket próprio (`wiki:`): exaurir o
+    limite da wiki não trava resiliência (que mantém o bucket de 30/60s)
+    e vice-versa.
+    """
+    ip = request.client.host if request.client else "unknown"
+    _rate_limit(f"wiki:{ip}:{user_key}", max_attempts=60, window_seconds=60)
+
+
+def rate_limit_iac(request: Request, user_key: str) -> None:
+    """Rate limit: 30 IaC generations per 60 seconds per IP+user (R6/R7).
+
+    Geração de scaffold IaC (GET /graphs/{id}/iac?format=tf|cdk) é mais
+    cara que leitura de doc — mesmo teto de resiliência (30/60s), em
+    bucket próprio (`iac:`).
+    """
+    ip = request.client.host if request.client else "unknown"
+    _rate_limit(f"iac:{ip}:{user_key}", max_attempts=30, window_seconds=60)
+
+
 # ---------------------------------------------------------------------------
 # Per-user daily LLM analyze budget (P1.9c / item 30)
 # Os tetos são constantes nomeadas; o enforcement é DURÁVEL em SQLite

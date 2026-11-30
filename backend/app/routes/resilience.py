@@ -1,4 +1,4 @@
-"""P0.5 — Resilience: failure injection, blast radius, circuit breakers, live doc.
+"""P0.5 — Resilience: failure injection, blast radius, circuit breakers.
 
 Ownership (IDOR-safe, item 1): todos os endpoints passam por
 `get_graph_or_404` — grafo de terceiro é 404, nunca 200. Helpers vêm de
@@ -7,7 +7,10 @@ Ownership (IDOR-safe, item 1): todos os endpoints passam por
 Rate limit (item 12): 30 req/60s por usuário (rate_limit_resilience) —
 diferente dos 5/60s da simulação completa. O endpoint de custo saiu para
 a rota própria `app.routes.cost` (R5, tag "cost", limiter 60/60s) — o
-PATH GET `/graphs/{id}/cost-estimate` é invariante (contrato front).
+PATH GET `/graphs/{id}/cost-estimate` é invariante (contrato front). O
+live doc saiu para a rota própria `app.routes.wiki` (R6, tag "wiki",
+limiter rate_limit_wiki 60/60s) — o PATH GET `/graphs/{id}/doc` é
+invariante.
 
 Contratos:
 - (a) S1b: `inject_failure(nodes, edges, node_id, mode, max_hops)` com
@@ -15,8 +18,9 @@ Contratos:
   O import do fallback abaixo só existe enquanto o S1b não aterrissa —
   remover quando `RESILIENCE_MAX_HOPS` vier do service.
 - (c) S3b: modelos de resposta em `app.schemas.simulation`
-  (FailureInjectionOut, BlastRadiusOut, CircuitBreakersOut, LiveDocOut;
-  CostEstimateOut vive na rota de custo, R5).
+  (FailureInjectionOut, BlastRadiusOut, CircuitBreakersOut; LiveDocOut
+  agora é consumido pela rota `app.routes.wiki` (R6); CostEstimateOut
+  vive na rota de custo, R5).
 """
 
 from __future__ import annotations
@@ -30,18 +34,16 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.user import User
 from app.rate_limit import rate_limit_resilience, user_rate_limit_key
-from app.routes._graph_helpers import _nfr_out, _parse_json_list, get_graph_or_404
+from app.routes._graph_helpers import _parse_json_list, get_graph_or_404
 from app.routes.auth import get_current_user
 from app.schemas.simulation import (
     BlastRadiusOut,
     CircuitBreakersOut,
     FailureInjectionOut,
-    LiveDocOut,
 )
 from app.services.blast_radius import compute_blast_radius
 from app.services.circuit_breaker import analyze_circuit_breakers
 from app.services.failure_injection import inject_failure
-from app.services.live_doc import build_live_doc
 
 try:  # S1b (contrato a): RESILIENCE_MAX_HOPS é exportado por failure_injection.
     from app.services.failure_injection import RESILIENCE_MAX_HOPS
@@ -124,25 +126,3 @@ def circuit_breakers_graph(
     graph = get_graph_or_404(db, current_user, graph_id)
     nodes, _edges = _graph_graph_data(graph)
     return analyze_circuit_breakers(nodes, _edges)
-
-
-@router.get("/graphs/{graph_id}/doc", response_model=LiveDocOut)
-def live_doc_graph(
-    graph_id: str,
-    request: Request,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-) -> LiveDocOut:
-    rate_limit_resilience(request, user_rate_limit_key(current_user))
-    graph = get_graph_or_404(db, current_user, graph_id)
-    nodes, edges = _graph_graph_data(graph)
-    # Item 14: context_text é campo fixo do ORM (sem getattr); _nfr_out
-    # nunca devolve None (fallback ProjectNfr()), então `if nfr` era morto.
-    nfr = _nfr_out(graph)
-    return build_live_doc(
-        graph.name,
-        nodes,
-        edges,
-        context=graph.context_text or "",
-        nfr=nfr.model_dump(),
-    )

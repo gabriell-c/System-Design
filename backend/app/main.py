@@ -50,6 +50,7 @@ from app.routes.settings import router as settings_router
 from app.routes.simulations import router as simulations_router
 from app.routes.threat import router as threat_router
 from app.routes.users import router as users_router
+from app.routes.wiki import router as wiki_router
 from app.routes.ws import router as ws_router, set_main_loop
 from app.seed import seed_default_users
 
@@ -245,4 +246,5 @@ app.include_router(resilience_router)
 app.include_router(cost_router)
 app.include_router(network_router)
 app.include_router(threat_router)
+app.include_router(wiki_router)
 app.include_router(ws_router)

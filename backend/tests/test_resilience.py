@@ -112,10 +112,7 @@ def test_resilience_routes(client):
     cost = client.get(f"/api/v1/graphs/{gid}/cost-estimate")
     assert cost.status_code == 200
     assert cost.json()["total_usd_month"] > 0
-
-    doc = client.get(f"/api/v1/graphs/{gid}/doc")
-    assert doc.status_code == 200
-    assert "markdown" in doc.json()
+    # /doc saiu para app.routes.wiki (R6) — asserts em tests/test_wiki_iac.py.
 
 
 # ---------------------------------------------------------------------------
@@ -167,7 +164,7 @@ def test_resilience_anonymous_401(anonymous_client):
     assert anonymous_client.post(f"/api/v1/graphs/{gid}/blast-radius", json={"node_id": "api"}).status_code == 401
     assert anonymous_client.get(f"/api/v1/graphs/{gid}/circuit-breakers").status_code == 401
     assert anonymous_client.get(f"/api/v1/graphs/{gid}/cost-estimate").status_code == 401
-    assert anonymous_client.get(f"/api/v1/graphs/{gid}/doc").status_code == 401
+    # /doc (401/404/shape/429) saiu para app.routes.wiki (R6) — testes em tests/test_wiki_iac.py.
 
 
 def test_resilience_cross_user_404_idor(client):
@@ -180,7 +177,7 @@ def test_resilience_cross_user_404_idor(client):
         assert other.post(f"/api/v1/graphs/{gid}/blast-radius", json={"node_id": "api"}).status_code == 404
         assert other.get(f"/api/v1/graphs/{gid}/circuit-breakers").status_code == 404
         assert other.get(f"/api/v1/graphs/{gid}/cost-estimate").status_code == 404
-        assert other.get(f"/api/v1/graphs/{gid}/doc").status_code == 404
+        # /doc e /iac (IDOR) → tests/test_wiki_iac.py::test_doc_route_idor_404 (R6).
     # O dono continua com acesso (não quebrou o caso legítimo).
     assert client.post(f"/api/v1/graphs/{gid}/failure-injection", json={"node_id": "api"}).status_code == 200
 
