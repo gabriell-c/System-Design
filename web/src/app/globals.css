@@ -383,6 +383,25 @@ body {
   background: var(--canvas-bg);
 }
 
+/* R14/c — flash de mudança remota (colaboração): pulso de outline de 1.5s no
+   wrapper do node (classe aplicada pelo canvas em `displayNodes` e zerada
+   via clearFlashedNodeIds — o keyframe termina em outline transparente). */
+.node-flash {
+  animation: node-flash-pulse 1.5s ease-out;
+}
+
+@keyframes node-flash-pulse {
+  0% {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
+  100% {
+    outline: 2px solid transparent;
+    outline-offset: 2px;
+  }
+}
+
 .sidebar-panel {
   background: var(--sidebar-bg);
   border-right: 1px solid var(--card-border);

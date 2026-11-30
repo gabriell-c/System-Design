@@ -66,6 +66,8 @@ const CLEARED_HIGHLIGHT_ON_GRAPH_CHANGE = {
   blastEdgeIds: [] as string[],
   blastLabels: null,
   lastInjection: null,
+  // R14/c — flash de mudança remota é transitório: não herda de outro gráfico.
+  flashNodeIds: [] as string[],
 } satisfies Partial<GraphState>;
 
 export function documentSlice(
@@ -128,6 +130,8 @@ export function documentSlice(
   | "loadGraph"
   | "loadSnapshot"
   | "applyRemote"
+  | "clearFlashedNodeIds"
+  | "flashNodeIds"
   | "reset"
 > {
   return {
@@ -143,6 +147,7 @@ export function documentSlice(
   selectedEdgeId: null,
   excalidrawElements: [],
   selectedExcalidrawElementId: null,
+  flashNodeIds: [],
   _pendingNodesChanges: null,
 
     setName: (name) => {
@@ -1269,7 +1274,14 @@ export function documentSlice(
     if (remote.analysis !== undefined) updates.analysis = remote.analysis;
     if (remote.context !== undefined) updates.context = remote.context ?? "";
     if (remote.nfr !== undefined) updates.nfr = normalizeNfr(remote.nfr);
+    // R14/c — flash de mudança remota: apenas ids com JSON alterado no
+    // snapshot (diff feito no badge, via diffNodeIds) — vazio não seta.
+    if (remote.flashIds && remote.flashIds.length > 0) updates.flashNodeIds = remote.flashIds;
     set(updates);
+  },
+
+  clearFlashedNodeIds: () => {
+    set({ flashNodeIds: [] });
   },
 
   reset: () => {

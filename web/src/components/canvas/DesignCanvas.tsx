@@ -184,6 +184,8 @@ function CanvasInner() {
   // `blastEdgeIds`; `blastHighlightEdgeIds` é do "Caminho crítico"
   // (analysis-slice). O canvas renderiza as duas, com um canal visual.
   const blastEdgeIds = useGraphStore((s) => s.blastEdgeIds);
+  const flashNodeIds = useGraphStore((s) => s.flashNodeIds);
+  const clearFlashedNodeIds = useGraphStore((s) => s.clearFlashedNodeIds);
   const reconcileOrphanCards = useGraphStore((s) => s.reconcileOrphanCards);
   const diagramKind = useGraphStore((s) => s.diagramKind);
   const parentGraphId = useGraphStore((s) => s.parentGraphId);
@@ -375,10 +377,23 @@ function CanvasInner() {
     );
   }, [edges, blastHighlightEdgeIds, blastEdgeIds]);
 
-  const displayNodes = useMemo(
-    () => visibleNodes(orderedNodes, canvasFilter, ownerTeam),
-    [orderedNodes, canvasFilter, ownerTeam],
-  );
+  const displayNodes = useMemo(() => {
+    const visible = visibleNodes(orderedNodes, canvasFilter, ownerTeam);
+    if (flashNodeIds.length === 0) return visible;
+    // R14/c — flash de mudança remota: `className` no node (o ReactFlow a
+    // aplica no wrapper `.react-flow__node`) → pulso de outline de 1.5s
+    // (CSS `node-flash` em globals.css). Caminho escolhido: mais barato que
+    // selecionar os nós (não pisa na seleção do usuário) — ~12 linhas.
+    const flash = new Set(flashNodeIds);
+    return visible.map((n) => (flash.has(n.id) ? { ...n, className: "node-flash" } : n));
+  }, [orderedNodes, canvasFilter, ownerTeam, flashNodeIds]);
+
+  // R14/c — auto-clear do flash: 1.5s depois a classe some sozinha.
+  useEffect(() => {
+    if (flashNodeIds.length === 0) return;
+    const t = window.setTimeout(() => clearFlashedNodeIds(), 1500);
+    return () => window.clearTimeout(t);
+  }, [flashNodeIds, clearFlashedNodeIds]);
 
   // After applying a template (or loading nodes into an empty canvas), frame the graph.
   const prevNodeCountRef = useRef(0);

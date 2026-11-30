@@ -122,6 +122,12 @@ export type GraphState = {
   blastLabels: { unreachable: string[]; degraded: string[] } | null;
   /** S3a (item 5) — última injeção por graphId; `null` quando não há. */
   lastInjection: LastInjection | null;
+  /**
+   * R14/c — nós destacados temporariamente após mudança remota (colaboração):
+   * o canvas aplica a classe `node-flash` (pulso de outline, 1.5s) e zera via
+   * `clearFlashedNodeIds` (chamado automaticamente pelo canvas).
+   */
+  flashNodeIds: string[];
   diffHighlights: DiffHighlight[];
   diagramKind: string | null;
   parentGraphId: string | null;
@@ -167,6 +173,8 @@ export type GraphState = {
   } | null) => void;
   clearBlastRadiusHighlight: () => void;
   setLastInjection: (lastInjection: LastInjection | null) => void;
+  /** R14/c — zera o flash de mudança remota (o canvas chama após 1.5s). */
+  clearFlashedNodeIds: () => void;
   addPatternNodes: (nodes: Node<CanvasNodeData>[]) => void;
   applyFixFromFinding: (action: FixAction) => boolean;
   applyTemplate: (template: ProjectTemplate) => void;
@@ -256,6 +264,8 @@ export type GraphState = {
     analysis?: AnalysisResult | null;
     context?: string | null;
     nfr?: ProjectNfr;
+    /** R14/c — ids de nós alterados no snapshot remoto (flash transitório no canvas). */
+    flashIds?: string[];
   }) => void;
   undo: () => boolean;
   redo: () => boolean;

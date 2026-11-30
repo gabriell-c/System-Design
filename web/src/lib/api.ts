@@ -287,10 +287,11 @@ export const api = {
     request<Project>(`/api/v1/projects/${id}/archive`, { method: "PATCH" }),
   pinProject: (id: string) =>
     request<Project>(`/api/v1/projects/${id}/pin`, { method: "PATCH" }),
-  getProjectShareUrl: (id: string) =>
-    request<{ share_url: string; share_token: string; is_public: boolean }>(
-      `/api/v1/projects/${id}/share-url`,
-    ),
+  /**
+   * GET /projects/{id}/share-url foi REMOVIDO do backend (R11 — feature de
+   * share de projeto morta): o método correspondente do client morreu junto.
+   * Share de GRAFO segue pelo endpoint /share/graphs/{id} (abaixo).
+   */
   createGraphShare: (graphId: string) =>
     request<{ share_token: string; share_url: string; read_only: boolean }>(
       `/api/v1/share/graphs/${graphId}`,
@@ -348,8 +349,15 @@ export const api = {
       added_edges: unknown[];
       removed_edges: unknown[];
     }>(`/api/v1/graphs/${graphId}/diff/${versionId}`),
-  // Comments
-  listComments: (graphId: string) => request<NodeComment[]>(`/api/v1/graphs/${graphId}/comments`),
+  // Comments — GET paginado (limit padrão 50 no servidor; `has_more`
+  // controla o "carregar mais" do canvas, R14).
+  listComments: (graphId: string, limit?: number, offset?: number) => {
+    const params = new URLSearchParams();
+    if (limit != null) params.set("limit", String(limit));
+    if (offset != null) params.set("offset", String(offset));
+    const qs = params.toString();
+    return request<CommentPage>(`/api/v1/graphs/${graphId}/comments${qs ? `?${qs}` : ""}`);
+  },
   createComment: (
     graphId: string,
     payload: {
@@ -552,6 +560,18 @@ export const api = {
 };
 
 export type AiProvider = "omniroute" | "openai" | "anthropic" | "custom";
+
+/**
+ * GET /graphs/{id}/comments paginado (R14): página de CommentOut +
+ * metadados — `total` alimenta o chip "+N mais comentários" do canvas.
+ */
+export type CommentPage = {
+  items: NodeComment[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+};
 
 export type AiSettings = {
   provider: AiProvider;

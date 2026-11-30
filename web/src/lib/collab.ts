@@ -5,8 +5,14 @@
  * de mesma origem viajam sozinhas no WebSocket):
  * - `hello` NÃO carrega identidade declarada pelo usuário; o servidor envia
  *   eventos de presença com userId/userName confiáveis;
- * - close 4001 = autenticação falhou, 4003 = não conectado / sala cheia →
- *   estado de erro permanente (sem loop de reconexão);
+ * - close 4001 = autenticação falhou → PERMANENTE (sem reconexão);
+ * - close 4003 + reason "forbidden" = sem acesso ao grafo → PERMANENTE;
+ * - close 4003 + reason "room full" (e demais closes transitórios) →
+ *   RETRY com backoff exponencial + jitter (base 2s, cap 30s);
+ * - servidor manda heartbeat app-level `{"type":"ping"}` → cliente responde
+ *   `{"type":"pong"}` imediatamente (R4);
+ * - `{"type":"state-dropped","bytes":N}` = push >64KB descartado pelo
+ *   servidor → seta a flag de sessão `stateDropped` (badge mostra alerta, R2);
  * - estado remoto é mesclado por elemento (per id): novo/alterado localmente
  *   vence, remoto deletado é removido, excalidraw é preservado (união).
  */
@@ -15,20 +21,26 @@ export type CollabPresence = {
   userId: string;
   displayName: string;
   color: string;
-  cursor?: { x: number; y: number };
   lastSeen: number;
 };
 
 /** Erro permanente — o provider não tenta reconectar nestes casos. */
-export type CollabAuthError = "auth" | "room-full";
+export type CollabAuthError = "auth" | "forbidden";
 
 export type CollabSession = {
   graphId: string;
   connected: boolean;
   peers: CollabPresence[];
   docVersion: number;
-  /** Populated on close code 4001 (auth) / 4003 (room full / not connected). */
+  /** Populated em close 4001 (auth) / 4003+"forbidden". */
   authError: CollabAuthError | null;
+  /**
+   * R2 — servidor descartou um state-update >64KB: o sync em tempo real
+   * ficou degradado para esta sessão (badge: ponto âmbar + tooltip).
+   */
+  stateDropped: boolean;
+  /** Tamanho (bytes) do push descartado — presente quando `stateDropped`. */
+  stateDroppedBytes: number | null;
 };
 
 export type GraphSnapshot = {
@@ -59,17 +71,31 @@ type TouchedSets = {
   edges: ReadonlySet<string>;
 };
 
+/** Hash por grupo de elementos: {id → JSON do elemento} (nós/arestas). */
+export type HashGroups = {
+  nodes: Map<string, string>;
+  edges: Map<string, string>;
+};
+
+/** Resultado da classificação de close (R13b — função pura, testável). */
+export type CloseDecision =
+  | { retry: false; authError: CollabAuthError }
+  | { retry: true };
+
 type GraphListener = (snapshot: MergedGraphSnapshot) => void;
 
 const COLORS = ["#6366f1", "#a78bfa", "#f472b6", "#34d399", "#fbbf24"];
 const COLLAB_PATH = "/api/v1/ws/collab";
-/** 4001 auth falhou / 4003 sala cheia ou não conectado — sem reconexão. */
-const PERMANENT_CLOSE_CODES = new Set([4001, 4003]);
 /** Coalescing de state-update: no máx. 1 mensagem de push a cada 300ms. */
 const PUSH_THROTTLE_MS = 300;
 /** Teto da fila offline: cada mensagem é um snapshot full (idempotente/LWW),
  *  então as mais antigas são suplantadas — descarta as que estouram o teto. */
 const OFFLINE_QUEUE_MAX = 20;
+/** R13b/c — base e teto do backoff exponencial de reconexão transitória. */
+const RECONNECT_BASE_MS = 2000;
+const RECONNECT_CAP_MS = 30_000;
+/** Jitter soma até 50% do delay computado (sorteio testável por seed). */
+const RECONNECT_JITTER_FRACTION = 0.5;
 
 function hash(s: string): number {
   let h = 0;
@@ -85,7 +111,8 @@ function elementId(item: unknown): string | null {
   return typeof id === "string" && id.length > 0 ? id : null;
 }
 
-function hashByIds(items: unknown[]): Map<string, string> {
+/** {id → JSON do elemento} — diff/LWW e skip de push idêntico usam este mapa. */
+export function hashByIds(items: unknown[]): Map<string, string> {
   const out = new Map<string, string>();
   for (const item of items) {
     const id = elementId(item);
@@ -94,8 +121,59 @@ function hashByIds(items: unknown[]): Map<string, string> {
   return out;
 }
 
+/**
+ * R14 — ids de nós cujo JSON mudou entre os dois mapas (flash de mudança
+ * remota). Itens apagados no merge não flasheiam (saiu do canvas).
+ */
+export function diffNodeIds(current: Map<string, string>, previous: Map<string, string>): string[] {
+  const out: string[] = [];
+  for (const [id, h] of current) {
+    if (previous.get(id) !== h) out.push(id);
+  }
+  return out;
+}
+
 function asArray(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
+}
+
+/**
+ * R13b/c — delay de reconexão transitória: base × 2^tentativas com cap,
+ * mais jitter aleatório de até RECONNECT_JITTER_FRACTION (0–50%) do delay.
+ * `jitter` é injetável para testes determinísticos (ex.: `() => 0`).
+ */
+export function reconnectDelay(attempt: number, jitter: () => number = Math.random): number {
+  const capped = Math.min(RECONNECT_BASE_MS * 2 ** attempt, RECONNECT_CAP_MS);
+  return Math.round(capped * (1 + jitter() * RECONNECT_JITTER_FRACTION));
+}
+
+/**
+ * R13b — classificação de close (pura):
+ * - 4001 (auth falhou) → permanente;
+ * - 4003 + reason "forbidden" (sem acesso ao grafo) → permanente;
+ * - 4003 "room full" e qualquer outro close → transitório (backoff + jitter).
+ */
+export function classifyClose(code: number, reason: string): CloseDecision {
+  if (code === 4001) return { retry: false, authError: "auth" };
+  if (code === 4003 && reason === "forbidden") return { retry: false, authError: "forbidden" };
+  return { retry: true };
+}
+
+/**
+ * R13a — há algo novo para enviar? Verdadeiro quando algum grupo (nós/
+ * arestas) difere do último push. Idêntico → o push é pulado (mata o eco
+ * A→B→A: applyRemote remoto altera a store → o efeito repusharia o mesmo
+ * snapshot de volta).
+ */
+export function shouldPush(current: HashGroups, lastPushed: HashGroups): boolean {
+  const differs = (a: Map<string, string>, b: Map<string, string>): boolean => {
+    if (a.size !== b.size) return true;
+    for (const [id, h] of a) {
+      if (b.get(id) !== h) return true;
+    }
+    return false;
+  };
+  return differs(current.nodes, lastPushed.nodes) || differs(current.edges, lastPushed.edges);
 }
 
 /**
@@ -185,11 +263,12 @@ export class CollabProvider {
   private session: CollabSession;
   private ws: WebSocket | null = null;
   private closed = false;
-  private authError: CollabAuthError | null = null;
   /** Último estado local conhecido (nodes/edges/excalidraw + fields pass-through). */
   private lastLocal: GraphSnapshot;
-  private baselineHashes: { nodes: Map<string, string>; edges: Map<string, string> } | null = null;
-  private lastPushedHashes: { nodes: Map<string, string>; edges: Map<string, string> };
+  private baselineHashes: HashGroups | null = null;
+  private lastPushedHashes: HashGroups;
+  /** R13a — JSON do excalidraw incluído no último push (skip de echo). */
+  private lastPushedExcalidrawJson: string;
   private touchedNodes = new Set<string>();
   private touchedEdges = new Set<string>();
   private offlineQueue: string[] = [];
@@ -198,6 +277,8 @@ export class CollabProvider {
   /** Coalesce push: no máximo uma state-update a cada PUSH_THROTTLE_MS. */
   private pushTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingPush: string | null = null;
+  /** R13b/c — tentativas de reconexão transitória (zera a cada open). */
+  private reconnectAttempt = 0;
 
   constructor(graphId: string) {
     this.graphId = graphId;
@@ -207,9 +288,12 @@ export class CollabProvider {
       peers: [],
       docVersion: 0,
       authError: null,
+      stateDropped: false,
+      stateDroppedBytes: null,
     };
     this.lastLocal = { nodes: [], edges: [], excalidrawElements: [] };
     this.lastPushedHashes = { nodes: new Map(), edges: new Map() };
+    this.lastPushedExcalidrawJson = JSON.stringify([]);
   }
 
   /** Seed inicial (estado carregado da API) — estabelece a baseline sem tocar "touched". */
@@ -223,6 +307,7 @@ export class CollabProvider {
       nodes: new Map(this.baselineHashes.nodes),
       edges: new Map(this.baselineHashes.edges),
     };
+    this.lastPushedExcalidrawJson = JSON.stringify(snapshot.excalidrawElements ?? []);
     this.touchedNodes.clear();
     this.touchedEdges.clear();
   }
@@ -232,10 +317,24 @@ export class CollabProvider {
    * sala uma `state-update` no máximo a cada PUSH_THROTTLE_MS.
    * Novo/alterado desde o último push entra no set de touched — usado para o
    * merge last-writer-wins.
+   *
+   * R13a — se os grupos de hashes (nós/arestas) estão idênticos ao último
+   * push E o excalidraw não mudou, NADA é enviado (nem timer): é o caso do
+   * eco, onde o applyRemote remoto acabou de igualar a store ao conteúdo
+   * que já estava na sala.
    */
   pushLocalSnapshot(snapshot: GraphSnapshot): void {
     this.lastLocal = this.withExcalidraw(snapshot, this.lastLocal.excalidrawElements ?? []);
-    this.markTouched(snapshot);
+    const current: HashGroups = {
+      nodes: hashByIds(snapshot.nodes),
+      edges: hashByIds(snapshot.edges),
+    };
+    const excalidrawJson = JSON.stringify(snapshot.excalidrawElements ?? []);
+    if (!shouldPush(current, this.lastPushedHashes) && excalidrawJson === this.lastPushedExcalidrawJson) {
+      return;
+    }
+    this.markTouched(current);
+    this.lastPushedExcalidrawJson = excalidrawJson;
     this.pendingPush = JSON.stringify({
       type: "state-update",
       graph_id: this.graphId,
@@ -264,28 +363,24 @@ export class CollabProvider {
     }
   }
 
-  private markTouched(snapshot: GraphSnapshot): void {
-    const diff = (
-      items: unknown[],
-      group: "nodes" | "edges",
-    ): void => {
-      const current = hashByIds(items);
+  private markTouched(current: HashGroups): void {
+    const diff = (items: Map<string, string>, group: "nodes" | "edges"): void => {
       const previous = this.lastPushedHashes[group];
       if (this.baselineHashes === null) {
         // Primeira observação = baseline (estado inicial vindo da API).
-        this.baselineHashes = { nodes: hashByIds(snapshot.nodes), edges: hashByIds(snapshot.edges) };
+        this.baselineHashes = { nodes: new Map(current.nodes), edges: new Map(current.edges) };
       } else if (previous.size > 0) {
-        for (const [id, h] of current) {
+        for (const [id, h] of items) {
           if (previous.get(id) !== h) {
             const target = group === "nodes" ? this.touchedNodes : this.touchedEdges;
             target.add(id);
           }
         }
       }
-      this.lastPushedHashes[group] = current;
+      this.lastPushedHashes[group] = items;
     };
-    diff(snapshot.nodes, "nodes");
-    diff(snapshot.edges, "edges");
+    diff(current.nodes, "nodes");
+    diff(current.edges, "edges");
   }
 
   connect(baseURL: string): void {
@@ -300,7 +395,16 @@ export class CollabProvider {
     // WebSocket de mesma origem: cookies viajam automaticamente.
     this.ws = new WebSocket(url);
     this.ws.onopen = () => {
-      this.session = { ...this.session, connected: true, authError: null, peers: [] };
+      this.reconnectAttempt = 0;
+      // Sessão nova: o alerta de state-dropped é por sessão (R2) — zera.
+      this.session = {
+        ...this.session,
+        connected: true,
+        authError: null,
+        peers: [],
+        stateDropped: false,
+        stateDroppedBytes: null,
+      };
       this.emit();
       // hello SEM identidade — o servidor injeta presença a partir do token.
       this.ws?.send(JSON.stringify({ type: "hello", graph_id: this.graphId }));
@@ -326,6 +430,18 @@ export class CollabProvider {
         this.session = { ...this.session, connected: true };
         this.emit();
         break;
+      case "ping":
+        // R4 — heartbeat app-level: o sweeper do servidor fecha sockets
+        // sem pong há >75s; responde imediatamente (não é evento de estado).
+        this.ws?.send(JSON.stringify({ type: "pong" }));
+        break;
+      case "state-dropped": {
+        // R2 — push >64KB foi descartado: alerta no badge (âmbar + tooltip).
+        const bytes = typeof m.bytes === "number" ? m.bytes : null;
+        this.session = { ...this.session, stateDropped: true, stateDroppedBytes: bytes };
+        this.emit();
+        break;
+      }
       case "snapshot":
       case "state-update":
         this.handleRemoteState(m);
@@ -345,8 +461,6 @@ export class CollabProvider {
                 typeof p.color === "string"
                   ? p.color
                   : COLORS[Math.abs(hash(userId)) % COLORS.length]!,
-              cursor:
-                typeof p.x === "number" && typeof p.y === "number" ? { x: p.x, y: p.y } : undefined,
               lastSeen: Date.now(),
             } as CollabPresence;
           })
@@ -385,6 +499,7 @@ export class CollabProvider {
       nodes: new Map(this.baselineHashes.nodes),
       edges: new Map(this.baselineHashes.edges),
     };
+    this.lastPushedExcalidrawJson = JSON.stringify(merged.excalidrawElements);
     this.touchedNodes.clear();
     this.touchedEdges.clear();
     this.session = { ...this.session, docVersion: this.session.docVersion + 1 };
@@ -400,24 +515,27 @@ export class CollabProvider {
 
   private onClose(event: CloseEvent): void {
     this.ws = null;
-    const permanent = PERMANENT_CLOSE_CODES.has(event.code);
-    if (permanent) {
+    const decision = classifyClose(event.code, event.reason);
+    if (!decision.retry) {
       this.closed = true;
-      this.authError = event.code === 4001 ? "auth" : "room-full";
       this.offlineQueue = [];
     }
     this.session = {
       ...this.session,
       connected: false,
-      authError: permanent ? this.authError : this.session.authError,
+      authError: decision.retry ? this.session.authError : decision.authError,
     };
     this.emit();
-    if (!permanent && this.lastBaseURL) {
+    if (decision.retry && this.lastBaseURL) {
+      // R13b/c — close transitório (4003 "room full", queda de rede, …):
+      // backoff exponencial + jitter substitui o fixo de 2s.
+      const delay = reconnectDelay(this.reconnectAttempt);
+      this.reconnectAttempt += 1;
       setTimeout(() => {
         if (!this.closed && this.session.connected === false && this.lastBaseURL) {
           this.connect(this.lastBaseURL);
         }
-      }, 2000);
+      }, delay);
     }
   }
 

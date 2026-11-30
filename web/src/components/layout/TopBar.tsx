@@ -32,6 +32,7 @@ import { copyToClipboard } from "@/lib/clipboard";
 import { parseImportPayload } from "@/lib/export";
 import { useGraphStore } from "@/lib/graph-store";
 import { ARCHITECTURE_VIEWS, type ArchitectureView } from "@/lib/architecture-view";
+import { isArchData } from "@/lib/types";
 
 type Props = {
   onAnalyze: () => void;
@@ -491,6 +492,20 @@ export default function TopBar({ onAnalyze, onToggleFocus, focusMode, hideAnalys
                     void (async () => {
                       if (!graphId) return;
                       try {
+                        // R12 — aviso PII ANTES de copiar o link: a URL somente
+                        // leitura expõe o diagrama inteiro a quem a tiver.
+                        const piiCount = nodes.filter(
+                          (n) =>
+                            isArchData(n.data) &&
+                            n.data.piiSensitivity != null &&
+                            n.data.piiSensitivity !== "none",
+                        ).length;
+                        if (piiCount > 0) {
+                          pushUiNotice({
+                            type: "info",
+                            text: `Este grafo contém ${piiCount} dado(s) PII marcado(s) — qualquer pessoa com a URL vê o diagrama.`,
+                          });
+                        }
                         const share = await api.createGraphShare(graphId);
                         const url = `${window.location.origin}${share.share_url}`;
                         const copied = await copyToClipboard(url);
