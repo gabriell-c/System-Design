@@ -85,6 +85,16 @@ export function canonicalExportPayload(payload: Omit<GraphExport, "checksum">): 
   return JSON.stringify(deepSortValue(payload));
 }
 
+/**
+ * S2/F6 — regra LEGACY (pré-deep-sort): ordena SOMENTE as chaves de
+ * top-level; objetos aninhados mantêm a ordem original. Espelha a
+ * canonicidade antiga (`JSON.stringify(payload, Object.keys(payload).sort())`)
+ * — fica aqui para a importação migratória e para os testes.
+ */
+export function legacyCanonicalPayload(payload: Omit<GraphExport, "checksum">): string {
+  return JSON.stringify(payload, Object.keys(payload).sort());
+}
+
 export async function sha256Hex(text: string): Promise<string> {
   const data = new TextEncoder().encode(text);
   const digest = await crypto.subtle.digest("SHA-256", data);
@@ -146,9 +156,15 @@ export async function parseImportPayload(raw: unknown): Promise<GraphExport> {
   if (typeof data.checksum === "string" && data.checksum.length > 0) {
     const expected = await sha256Hex(canonicalExportPayload(parsed));
     if (expected !== data.checksum) {
-      throw new Error(
-        "Arquivo corrompido: checksum não corresponde — pode ter sido gerado por outra versão do Archia; remova o campo checksum do arquivo e tente de novo.",
-      );
+      // S2/F6 — recompute com a regra LEGACY antes de rejeitar: versões
+      // anteriores do Archia geraram o checksum com o top-level sort.
+      const legacyExpected = await sha256Hex(legacyCanonicalPayload(parsed));
+      if (legacyExpected !== data.checksum) {
+        throw new Error(
+          "Arquivo corrompido: checksum não corresponde — pode ter sido gerado por outra versão do Archia; remova o campo checksum do arquivo e tente de novo.",
+        );
+      }
+      // migrado: checksum legacy (top-level sort) da versão anterior — importado sem erro
     }
     parsed.checksum = data.checksum;
   }

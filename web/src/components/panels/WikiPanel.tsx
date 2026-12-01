@@ -153,7 +153,7 @@ export default function WikiPanel() {
               )}
             </p>
             <p className="text-sm text-[var(--muted)]">
-              Atualizado: {new Date(doc.updated_at).toLocaleString()} (UTC)
+              Gerado em {new Date(doc.updated_at).toLocaleString()} (UTC)
             </p>
           </div>
         </div>

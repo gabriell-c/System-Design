@@ -159,7 +159,7 @@ export default function ExportMenu({ onDone }: Props) {
         downloadText(`${base}.architecture-package.md`, markdown, "text/markdown;charset=utf-8");
         pushUiNotice({
           type: "success",
-          text: `Pacote único (.md c/ diagrama) exportado (${kb} KB).`,
+          text: `Pacote único (.md c/ diagrama) exportado (${kb} KB)${filterNote}.`,
         });
       } else if (kind === "csv") {
         // R15 — espelho em planilha: export de dados → nós COMPLETOS

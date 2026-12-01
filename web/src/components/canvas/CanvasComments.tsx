@@ -4,7 +4,7 @@ import { MessageSquare, MessageSquarePlus, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useReactFlow } from "@xyflow/react";
 import { api, ApiRateLimitError } from "@/lib/api";
-import { reconnectDelay } from "@/lib/collab";
+import { classifyClose, reconnectDelay } from "@/lib/collab";
 import { rateLimitMessage } from "@/lib/cost-view";
 import { API_BASE } from "@/lib/api-base";
 import { useGraphStore } from "@/lib/graph-store";
@@ -15,6 +15,9 @@ import type { CanvasComment, NodeComment } from "@/lib/types";
  * R15 — reconexão do WS de comentários com o backoff + jitter do provider
  * (mesmo helper `reconnectDelay`), re-list ao reabrir, toast em
  * `comment.deleted`, item otimista completo e pin com ícone/autor limpo.
+ * N2 — close permanente (4001/4003, via `classifyClose`) PARA de reconectar.
+ * S5 — "carregar mais" e o chip "+N mais" usam o contador SERVER
+ * (itens do REST), não `comments.length` (otimistas/WS pulavam itens).
  * R14 — "carregar mais": paginação do GET (limit 50 padrão no servidor);
  * chip flutuante "+N mais" quando `has_more` (N = total - carregados).
  */
@@ -45,11 +48,17 @@ export default function CanvasComments() {
   const [pendingPos, setPendingPos] = useState<{ x: number; y: number } | null>(null);
   /** R14 — total do servidor (chip "+N mais": N = total - carregados). */
   const [commentsTotal, setCommentsTotal] = useState<number | null>(null);
+  /** S5 — itens carregados do REST (páginas): próximo offset e base do chip.
+   * Deliberadamente NÃO `comments.length` — este inclui otimistas/WS. */
+  const [serverLoaded, setServerLoaded] = useState(0);
   const [loadMoreInFlight, setLoadMoreInFlight] = useState(false);
 
   /**
    * R14 — página do servidor (limit padrão 50, offset do chamador): atualiza
    * `commentsTotal` e (quando `append`) concatena ao que já está no store.
+   * S5 — o contador server-based sai do offset PEDIDO + linhas recebidas
+   * (não do estado): evita que o callback mude de identidade e derrube o
+   * efeito do WS.
    */
   const fetchComments = useCallback(
     async (offset: number, append: boolean) => {
@@ -58,6 +67,7 @@ export default function CanvasComments() {
       setCommentsTotal(page.total);
       const rows = page.items.map(mapRow);
       setCanvasComments(append ? [...useGraphStore.getState().canvasComments, ...rows] : rows);
+      setServerLoaded(append ? offset + rows.length : rows.length);
     },
     [graphId, setCanvasComments],
   );
@@ -87,12 +97,12 @@ export default function CanvasComments() {
     };
   }, [graphId, fetchComments, pushUiNotice]);
 
-  /** R14 — "carregar mais": próxima página (offset = carregados) em append. */
+  /** R14/S5 — "carregar mais": próxima página (offset SERVER) em append. */
   async function loadMore() {
     if (!graphId || loadMoreInFlight) return;
     setLoadMoreInFlight(true);
     try {
-      await fetchComments(comments.length, true);
+      await fetchComments(serverLoaded, true);
     } catch (e) {
       pushUiNotice({
         type: "error",
@@ -194,10 +204,18 @@ export default function CanvasComments() {
       }
     }
 
-    function handleClose() {
+    function handleClose(ev: CloseEvent) {
       ws = null;
       if (disposed) return;
-      // R15 — backoff exponencial + jitter (mesmo helper do provider R13).
+      // N2 — close PERMANENTE (4001 auth / 4003 forbidden): NÃO reconecta —
+      // sessão expirada/accesso revogado não volta, e o backoff antigo
+      // loopava para sempre. Zera o contador e para.
+      const decision = classifyClose(ev.code, ev.reason);
+      if (!decision.retry) {
+        reconnectAttempt = 0;
+        return;
+      }
+      // R15 — close transitório: backoff exponencial + jitter (helper R13).
       const delay = reconnectDelay(reconnectAttempt);
       reconnectAttempt += 1;
       reconnectTimer = setTimeout(openSocket, delay);
@@ -216,7 +234,7 @@ export default function CanvasComments() {
       }
       ws.onopen = () => handleOpen();
       ws.onmessage = (ev) => handleMessage(ev as MessageEvent);
-      ws.onclose = () => handleClose();
+      ws.onclose = handleClose;
     }
 
     openSocket();
@@ -301,16 +319,16 @@ export default function CanvasComments() {
           <CommentPin key={c.id} comment={c} />
         ))}
 
-      {/* R14 — "carregar mais": chip flutuante só quando há página seguinte
-          (N = total do servidor - já carregados). */}
-      {commentsTotal != null && commentsTotal > comments.length && (
+      {/* R14/S5 — "carregar mais": chip flutuante só quando há página
+          seguinte (N = total do servidor - itens carregados do REST). */}
+      {commentsTotal != null && commentsTotal > serverLoaded && (
         <button
           type="button"
           className="absolute bottom-3 left-3 z-20 rounded-full border border-[var(--border)] bg-[var(--surface-1)]/90 px-3 py-1.5 text-xs text-[var(--muted-fg)] backdrop-blur"
           onClick={() => void loadMore()}
           disabled={loadMoreInFlight}
         >
-          +{commentsTotal - comments.length} mais comentários
+          +{commentsTotal - serverLoaded} mais comentários
         </button>
       )}
 

@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseImportPayload, toArchitectureMarkdown, toExportPayload } from "./export.ts";
+import {
+  legacyCanonicalPayload,
+  parseImportPayload,
+  sha256Hex,
+  toArchitectureMarkdown,
+  toExportPayload,
+} from "./export.ts";
 
 test("export roundtrip preserves nodes and edges", async () => {
   const nodes = [
@@ -36,6 +42,47 @@ test("parseImportPayload rejects corrupted checksum", async () => {
   await assert.rejects(
     () => parseImportPayload(exported),
     /checksum não corresponde/,
+  );
+});
+
+// S2/F6 — checksum da versão ANTERIOR (regra legacy: top-level sort): o
+// payload precisa de objetos aninhados para as regras divergirem.
+const legacyNodes = [
+  {
+    id: "n1",
+    type: "arch",
+    position: { x: 10, y: 20 },
+    data: {
+      kind: "backend" as const,
+      label: "FastAPI",
+      catalogId: "be-fastapi",
+      tech: "FastAPI",
+      config: { framework: "FastAPI" },
+    },
+  },
+];
+
+test("F6 — legacy-rule checksum is accepted (migrated import)", async () => {
+  const edges = [{ id: "e1", source: "n1", target: "n1" }];
+  const { checksum: deepChecksum, ...base } = await toExportPayload("Legacy", legacyNodes, edges, null);
+  const legacyChecksum = await sha256Hex(legacyCanonicalPayload(base));
+  // Caso real da migração: as regras divergem (ordem das chaves aninhadas).
+  assert.notEqual(legacyChecksum, deepChecksum);
+  const parsed = await parseImportPayload(JSON.parse(JSON.stringify({ ...base, checksum: legacyChecksum })));
+  assert.equal(parsed.name, "Legacy");
+  assert.equal(parsed.nodes.length, 1);
+  assert.equal(parsed.edges.length, 1);
+  assert.equal(parsed.checksum, legacyChecksum);
+});
+
+test("F6 — checksum wrong under BOTH rules throws the pt-BR hint", async () => {
+  const edges = [{ id: "e1", source: "n1", target: "n1" }];
+  const { ...base } = await toExportPayload("Corrompido", legacyNodes, edges, null);
+  const other = await toExportPayload("Outro", [], [], null);
+  // Checksum de OUTRO payload: não confere em deep-sort nem em legacy.
+  await assert.rejects(
+    () => parseImportPayload({ ...base, checksum: other.checksum }),
+    /Arquivo corrompido: checksum não corresponde.*remova o campo checksum/,
   );
 });
 
