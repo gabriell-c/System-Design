@@ -193,3 +193,26 @@ def test_project_update_is_public_toggle_no_token(client):
         assert resp.status_code == 200, resp.text
         assert resp.json()["is_public"] is flag
         assert resp.json()["share_token"] is None
+
+
+def test_senior_role_can_create_and_revoke_share_of_other_user_graph(client):
+    """T4 — papel senior (can_edit_graph via _graph_helpers) cria/revoga
+    share de grafo de outro dono: 200/204."""
+    gid = _create_graph(client)
+    with _other_user_session() as other:
+        me = other.get("/api/v1/auth/me").json()
+        from app.database import SessionLocal
+        from app.models.user import User
+
+        with SessionLocal() as db:
+            u = db.get(User, int(me["id"]))
+            u.role = "senior"
+            db.commit()
+        created = other.post(f"/api/v1/share/graphs/{gid}")
+        assert created.status_code == 200, created.text
+        token = created.json()["share_token"]
+        assert token
+        revoked = other.delete(f"/api/v1/share/graphs/{gid}")
+        assert revoked.status_code == 204
+        # Token morto — até o dono não recria sem novo POST.
+        assert client.get(f"/api/v1/share/{token}").status_code == 404

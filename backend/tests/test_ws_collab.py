@@ -71,6 +71,16 @@ def _grant_read(peer_client: TestClient, gid: str) -> None:
         db.commit()
 
 
+def _grant_write(peer_client: TestClient, gid: str) -> None:
+    """ACL write: peer escreve — desde o write-gate (F1) só quem tem
+    can_edit_graph empurra state-update aceito pela sala. Valores válidos
+    de GraphAccess.role: read|write|admin."""
+    me = peer_client.get("/api/v1/auth/me").json()
+    with SessionLocal() as db:
+        db.add(GraphAccess(id=new_uuid(), graph_id=gid, team=me["email"], role="write"))
+        db.commit()
+
+
 def _graph(client: TestClient, nodes=None, edges=None) -> str:
     return client.post(
         "/api/v1/graphs", json={"name": "collab", "nodes": nodes or [], "edges": edges or []}
@@ -164,6 +174,12 @@ class _FakeClock:
             return self._frozen
         return time.monotonic()
 
+    def time(self) -> float:
+        # Wall-clock real: usado pelo `_room_state_ts` da guarda F2 (flush
+        # stale compara com `Graph.updated_at`); o bucket de rate limit usa
+        # apenas `monotonic` (o que fica congelado).
+        return time.time()
+
     def release(self) -> None:
         self._frozen_active = False
 
@@ -177,8 +193,8 @@ class TestCollabPersistence:
         gid = _graph(client, nodes=[{"id": "n0"}], edges=[{"id": "e0"}])
         row_before = _graph_row(gid)
         with _user_session("frank") as peer:
-            _grant_read(peer, gid)
-            frank_id = str(peer.get("/api/v1/auth/me").json()["id"])
+            _grant_write(peer, gid)
+            frank_email = peer.get("/api/v1/auth/me").json()["email"]
             monkeypatch.setattr(collab_persist, "COLLAB_PERSIST_DEBOUNCE_S", 0.05)
             ws_senior = client.websocket_connect("/api/v1/ws/collab")
             with ws_senior:
@@ -198,17 +214,18 @@ class TestCollabPersistence:
                     assert row["edges"] == row_before["edges"]  # ausente → intacto
                     assert row["context"] == row_before["context"]
                     assert row["nfr"] == row_before["nfr"]
-                    # R7 — auditoria com o pusher (frank) como actor.
+                    # R7/F4 — auditoria com o e-mail do pusher (frank) como actor
+                    # (sentinel user-{id} só quando o e-mail não está no banco).
                     entries = _collab_audit(gid)
                     assert entries, "esperava AuditEntry collab-persist"
-                    assert all(e.user_email == frank_id for e in entries)
+                    assert all(e.user_email == frank_email for e in entries)
 
     def test_flush_persists_when_room_becomes_empty(self, client, monkeypatch):
         """Debounce alto → a write só acontece no flush do room-empty."""
         monkeypatch.setattr(collab_persist, "COLLAB_PERSIST_DEBOUNCE_S", 3600.0)
         gid = _graph(client)
         with _user_session("frank") as peer:
-            _grant_read(peer, gid)
+            _grant_write(peer, gid)
             ws_senior = client.websocket_connect("/api/v1/ws/collab")
             with ws_senior:
                 ws_senior.send_json({"type": "hello", "graph_id": gid})
@@ -257,7 +274,7 @@ class TestStateDropped:
 
         gid = _graph(client)
         with _user_session("frank") as peer:
-            _grant_read(peer, gid)
+            _grant_write(peer, gid)
             ws_senior = client.websocket_connect("/api/v1/ws/collab")
             with ws_senior:
                 ws_senior.send_json({"type": "hello", "graph_id": gid})
@@ -288,7 +305,7 @@ class TestStateDropped:
         monkeypatch.setattr(ws_mod, "time", clock)
         gid = _graph(client)
         with _user_session("frank") as peer:
-            _grant_read(peer, gid)
+            _grant_write(peer, gid)
             ws_senior = client.websocket_connect("/api/v1/ws/collab")
             with ws_senior:
                 ws_senior.send_json({"type": "hello", "graph_id": gid})
@@ -335,7 +352,7 @@ class TestHeartbeat:
         monkeypatch.setattr(ws_mod, "WS_PONG_TIMEOUT_S", 0.5)
         gid = _graph(client)
         with _user_session("frank") as peer:
-            _grant_read(peer, gid)
+            _grant_write(peer, gid)
             ws_senior = client.websocket_connect("/api/v1/ws/collab")
             with ws_senior:
                 ws_senior.send_json({"type": "hello", "graph_id": gid})
@@ -409,7 +426,7 @@ class TestHeartbeat:
         monkeypatch.setattr(ws_mod, "WS_PONG_TIMEOUT_S", 0.05)
         gid = _graph(client)
         with _user_session("frank") as peer:
-            _grant_read(peer, gid)
+            _grant_write(peer, gid)
             ws_senior = client.websocket_connect("/api/v1/ws/collab")
             with ws_senior:
                 ws_senior.send_json({"type": "hello", "graph_id": gid})
@@ -515,3 +532,75 @@ class TestCommentsR9:
         resp = client.post(f"/api/v1/graphs/{gid}/comments", json={"text": "autoria"})
         assert resp.json()["author"] == me["email"]
         assert resp.json()["author"] != "anonymous"
+
+
+class TestWriteGate:
+    """F1 (regressão R1) — viewer (ACL read) entra na sala P2, mas seu
+    state-update é no-op: nada é bridgeado ao pusher, nada persiste no DB
+    (nem no debounce, nem no flush do room-empty)."""
+
+    def test_read_only_push_not_persisted(self, client, monkeypatch):
+        monkeypatch.setattr(collab_persist, "COLLAB_PERSIST_DEBOUNCE_S", 0.05)
+        gid = _graph(client, nodes=[{"id": "n0"}], edges=[{"id": "e0"}])
+        row_before = _graph_row(gid)
+        with _user_session("eve") as peer:
+            _grant_read(peer, gid)  # SOMENTE leitura
+            ws_senior = client.websocket_connect("/api/v1/ws/collab")
+            with ws_senior:
+                ws_senior.send_json({"type": "hello", "graph_id": gid})
+                for _ in range(3):
+                    ws_senior.receive_json()
+                ws_peer = peer.websocket_connect("/api/v1/ws/collab")
+                with ws_peer:
+                    ws_peer.send_json({"type": "hello", "graph_id": gid})
+                    for _ in range(3):
+                        ws_peer.receive_json()
+                    # viewer empurra — o write-gate (can_edit_graph) deve
+                    # descartar: nem bridge, nem cache, nem persistência.
+                    ws_peer.send_json({"type": "state-update", "graph_id": gid, "nodes": [{"id": "evil"}]})
+                    time.sleep(0.3)  # janela do debounce
+                    assert _graph_row(gid)["nodes"] == [{"id": "n0"}]
+                    assert _collab_audit(gid) == []
+                # room esvaziou → flush stale/sem-cache: banco continua intacto
+            time.sleep(0.3)
+        row = _graph_row(gid)
+        assert row["nodes"] == row_before["nodes"]
+        assert _collab_audit(gid) == []
+
+
+class TestStaleFlush:
+    """F2 (regressão R2) — flush da sala NUNCA reverte um save REST mais
+    novo: push em t0, REST save em t0+ε (updated_at da linha > cache_ts),
+    flush no room-empty → escrita pulada (skip_stale), DB tem o conteúdo REST."""
+
+    def test_flush_does_not_revert_newer_rest_save(self, client, monkeypatch):
+        monkeypatch.setattr(collab_persist, "COLLAB_PERSIST_DEBOUNCE_S", 3600.0)
+        gid = _graph(client)
+        with _user_session("frank") as peer:
+            _grant_write(peer, gid)
+            ws_senior = client.websocket_connect("/api/v1/ws/collab")
+            with ws_senior:
+                ws_senior.send_json({"type": "hello", "graph_id": gid})
+                for _ in range(3):
+                    ws_senior.receive_json()
+                ws_peer = peer.websocket_connect("/api/v1/ws/collab")
+                with ws_peer:
+                    ws_peer.send_json({"type": "hello", "graph_id": gid})
+                    for _ in range(3):
+                        ws_peer.receive_json()
+                    # t0 — push aceito do writer (frank)
+                    ws_peer.send_json({"type": "state-update", "graph_id": gid, "nodes": [{"id": "A"}]})
+                    time.sleep(0.2)
+                    assert _graph_row(gid)["nodes"] == []  # debounce de 3600s: nada ainda
+                    # t0+ε — save REST mais novo (sem If-Match: update direto)
+                    r = client.put(
+                        f"/api/v1/graphs/{gid}",
+                        json={"nodes": [{"id": "B"}], "edges": []},
+                    )
+                    assert r.status_code == 200
+                    assert _graph_row(gid)["nodes"] == [{"id": "B"}]
+                # sala esvaziou → flush; cache_ts < updated_at da linha → PULA
+            time.sleep(0.3)
+        assert _graph_row(gid)["nodes"] == [{"id": "B"}]
+        # sem auditoria de collab-persist: a única escrita foi a REST (middleware)
+        assert _collab_audit(gid) == []

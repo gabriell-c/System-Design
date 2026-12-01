@@ -40,12 +40,22 @@ Dois endpoints compartilham as mesmas salas por grafo (`_rooms`):
 - persistência (R1/R7): o cache da sala é gravado no DB com debounce de 2s
   por grafo + flush obrigatório quando a sala esvazia (services/collab_persist),
   com `AuditEntry` action "collab-persist" e actor = último empurrador.
+- write-gate (F1): `state-update` é aceito SOMENTE para socket cujo usuário
+  tem `can_edit_graph` (dono/senior/ACL write); viewer (read) é no-op
+  (presença/snapshot continuam, log `ws_collab_state_readonly`).
+- flush stale (F2): a persistência carimba `_room_state_ts` no aceite; só
+  escreve se o cache for mais novo que `Graph.updated_at` — um save REST
+  mais novo não é reverter (guarda em services/collab_persist).
 
 `/api/v1/ws/graphs/{graph_id}` — rota legado ainda usada por
 `CanvasComments.tsx` (eventos `comment.created/updated/deleted`, emitidos
 pelas rotas REST via `broadcast_comment_event`). Mesma auth/limites; close
 4001/4003 unificado. Protocolo Yjs (ydoc-*) e `cursor` foram removidos: sem
-consumidor no front P2. (Sem heartbeat/persistência — só a rota P2 tem.)
+consumidor no front P2. A ponte client→`comment.*` foi REMOVIDA (anti-
+spoofing, S4): os eventos de comentário de verdade só chegam da própria
+rota REST via `broadcast_comment_event` (server→room); no receive loop o
+único tipo tratado é `hello` (re-anúncio de presença), todo o resto é
+ignorado. (Sem heartbeat/persistência — só a rota P2 tem.)
 
 SALAS SÃO PROCESS-LOCAIS — deploy multi-worker/multi-instância quebra
 colaboração (roadmap: backend compartilhado).
@@ -67,7 +77,7 @@ from app.auth.jwt import decode_token
 from app.database import SessionLocal
 from app.models.graph import Graph
 from app.models.user import User
-from app.routes._graph_helpers import can_view_graph
+from app.routes._graph_helpers import can_edit_graph, can_view_graph
 from app.services import collab_persist
 
 logger = logging.getLogger("archia.ws")
@@ -82,6 +92,9 @@ _presence: dict[WebSocket, dict[str, Any]] = {}
 _room_state: dict[str, dict[str, Any]] = {}
 # graph_id -> id (str) do último empurrador (actor da auditoria collab-persist, R7)
 _room_last_pusher: dict[str, str] = {}
+# graph_id -> wall-UTC (time.time) do último state-update aceito (F2 — carimbo
+# do cache; a persistência só escreve se for mais nova que Graph.updated_at)
+_room_state_ts: dict[str, float] = {}
 # websocket -> acompanhamento de R2/R3/R4 (timestampes monotônicos)
 _socket_health: dict[WebSocket, _SocketHealth] = {}
 # Main asyncio loop (set via app lifespan) para broadcast sync→async
@@ -131,6 +144,9 @@ class _SocketHealth:
     last_drop_notify: float = 0.0
     tokens: float = WS_STATE_MAX_MSG_PER_SEC
     last_refill: float = 0.0
+    # F1 — write-gate: state-update só é aceito se True (can_edit_graph).
+    # Default False = sockets da rota legado e qualquer registro sem write.
+    can_write: bool = False
 
 
 def _spawn(coro: Any, name: str | None = None) -> asyncio.Task:
@@ -271,6 +287,7 @@ async def _broadcast(graph_id: str, message: dict[str, Any], exclude: WebSocket 
     for ws in dead:
         _rooms.get(graph_id, set()).discard(ws)
         _presence.pop(ws, None)
+        _socket_health.pop(ws, None)  # N1 — health record do socket morto some (fim do leak)
 
 
 def broadcast_comment_event(graph_id: str, event: str, comment: dict[str, Any]) -> None:
@@ -388,10 +405,15 @@ async def _leave_room(graph_id: str, ws: WebSocket) -> None:
     _socket_health.pop(ws, None)
     if not room:
         # R1 — flush obrigatório: trabalho síncrono de DB roda em thread
-        # (não bloqueia o loop) e com referência forte (R5).
+        # (não bloqueia o loop) e com referência forte (R5). F2: o carimbo
+        # de aceite decide se a linha (save REST mais novo) vence o cache.
         cache = _room_state.get(graph_id, {})
         actor = _room_last_pusher.get(graph_id, "")
-        _spawn(asyncio.to_thread(collab_persist.flush, graph_id, cache, actor), "ws-flush")
+        cache_ts = _room_state_ts.pop(graph_id, 0.0)
+        _spawn(
+            asyncio.to_thread(collab_persist.flush, graph_id, cache, actor, cache_ts),
+            "ws-flush",
+        )
         _rooms.pop(graph_id, None)
         _room_state.pop(graph_id, None)
         _room_last_pusher.pop(graph_id, None)
@@ -434,6 +456,10 @@ async def ws_collab(websocket: WebSocket) -> None:
         if graph is None or not can_view_graph(db, user, graph):
             await websocket.close(code=WS_CLOSE_FORBIDDEN, reason="forbidden")
             return
+        # F1 — write-gate da sala (paridade com update_graph write=True):
+        # viewer fica no room (presença/snapshot), mas state-update só para
+        # quem edita (dono/senior/ACL write).
+        health.can_write = can_edit_graph(db, user, graph)
         room = _rooms.setdefault(graph_id, set())
         if len(room) >= MAX_PEERS_PER_ROOM:
             await websocket.close(code=WS_CLOSE_FORBIDDEN, reason="room full")
@@ -470,6 +496,13 @@ async def ws_collab(websocket: WebSocket) -> None:
                 # O socket está preso à sala do hello — ids de grafo distintos são ignorados.
                 if msg.get("graph_id") not in (None, graph_id):
                     continue
+                # F1 — socket read-only (sem can_edit_graph): push é no-op por
+                # design (o cliente P2 ignora o silêncio do server) — sem
+                # cache/schedule/broadcast/drop-notify. Viewers seguem com
+                # presença/snapshot; escrever exige acesso de edit.
+                if not health.can_write:
+                    logger.info("ws_collab_state_readonly graph=%s user=%s", graph_id, user.id)
+                    continue
                 diff = {k: msg.get(k) for k in _STATE_FIELDS if msg.get(k) is not None}
                 if not diff:
                     continue
@@ -479,9 +512,17 @@ async def ws_collab(websocket: WebSocket) -> None:
                     await _notify_state_dropped(websocket, health, raw)
                     continue
                 # R1 — cache da sala + persistência de debounce; actor = pusher (R7).
+                # F2 — carimbo de aceite (wall-UTC): só persiste se o cache for
+                # mais novo que a linha (save REST entre aceite e flush vence).
                 _room_state.setdefault(graph_id, {}).update(diff)
+                _room_state_ts[graph_id] = time.time()
                 _room_last_pusher[graph_id] = str(user.id)
-                collab_persist.schedule(graph_id, _room_state[graph_id], _room_last_pusher[graph_id])
+                collab_persist.schedule(
+                    graph_id,
+                    _room_state[graph_id],
+                    _room_last_pusher[graph_id],
+                    _room_state_ts[graph_id],
+                )
                 await _broadcast(
                     graph_id,
                     {"type": "state-update", "graph_id": graph_id, **diff},
@@ -550,14 +591,15 @@ async def ws_graph(graph_id: str, websocket: WebSocket) -> None:
             if msg is None:
                 continue
             mtype = str(msg.get("type", ""))
-            if mtype.startswith("comment."):
-                await _broadcast(graph_id, msg, exclude=websocket)
-            elif mtype == "hello":
+            if mtype == "hello":
                 await _broadcast(
                     graph_id,
                     {"type": "presence", "peers": _peers(graph_id)},
                     exclude=websocket,
                 )
+            # Anti-spoofing (S4): eventos `comment.*` só vêm do servidor
+            # (broadcast_comment_event); a bridge de cliente foi removida —
+            # qualquer outro tipo recebido é ignorado em silêncio.
     except WebSocketDisconnect:
         pass
     finally:

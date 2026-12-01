@@ -32,6 +32,10 @@ CDK_STACK_CLASS = "ScaffoldStack"
 DEFAULT_K8S_VERSION = "1.28"
 DEFAULT_LAMBDA_RUNTIME = "python3.11"
 DEFAULT_LAMBDA_HANDLER = "index.handler"
+# F5 — fallback do runtime CDK quando `cfg.runtime` vazio/inválido: o
+# DEFAULT_LAMBDA_RUNTIME ("python3.11") vira a constante `Runtime.PYTHON3_11`
+# (convenção do módulo: `re.sub("[^0-9A-Za-z]+", "_", ...).upper()`).
+CDK_DEFAULT_LAMBDA_RUNTIME_CONST = "PYTHON3_11"
 DEFAULT_CIDR_BLOCK = "10.0.0.0/16"
 DEFAULT_ALLOCATED_STORAGE_GB = 20
 DEFAULT_REGION = "sa-east-1"
@@ -168,6 +172,33 @@ def _unmapped_note(count: int, catalog_ids: list[str], phrase: str) -> str:
     return f"{count} {phrase} ({ids}) — ver `unmapped`."
 
 
+def _hcl_str(value: Any) -> str:
+    """F5 — conteúdo de literal de string HCL (entre aspas duplas) escapado:
+    `\\` → `\\\\`, `"` → `\\"`, newline → sequência literal de 4 chars `\\n`,
+    tab → `\\t`. Labels/configs do usuário nunca quebram a parse do HCL."""
+    s = str(value)
+    s = s.replace("\\", "\\\\")
+    s = s.replace('"', '\\"')
+    s = s.replace("\n", "\\n")
+    s = s.replace("\t", "\\t")
+    return s
+
+
+def _ts_str(value: Any) -> str:
+    """F5 — mesmo conjunto de escapes de `_hcl_str` para literais de string do
+    TypeScript (stack.ts). Aspas simples/tuplas não aparecem nos pontos de
+    injeção do scaffold; os escapes de backslash/aspas/newline/tab bastam."""
+    return _hcl_str(value)
+
+
+def _cfg_str(cfg: dict[str, Any], key: str, default: str) -> str:
+    """Valor de config como string não-vazia (F5): valor ausente, vazio ou
+    só-branco → default nomeado (ex.: runtime vazio → `python3.11`)."""
+    raw = cfg.get(key)
+    s = str(raw).strip() if raw is not None else ""
+    return s or default
+
+
 # ---------------------------------------------------------------------------
 # Terraform (HCL em texto)
 # ---------------------------------------------------------------------------
@@ -283,15 +314,19 @@ def _tf_resource_body(resource: dict[str, Any]) -> list[str]:
             "}",
         ]
     if resource_type == "aws_lambda_function":
+        # F5: label/configs escapados (aspa/newline não quebram a parse).
+        runtime = _cfg_str(cfg, "runtime", DEFAULT_LAMBDA_RUNTIME)
+        handler = _cfg_str(cfg, "handler", DEFAULT_LAMBDA_HANDLER)
         return [
-            f'function_name = "{label}"',
-            f'runtime = "{cfg.get("runtime", DEFAULT_LAMBDA_RUNTIME)}"',
-            f'handler = "{cfg.get("handler", DEFAULT_LAMBDA_HANDLER)}"',
+            f'function_name = "{_hcl_str(label)}"',
+            f'runtime = "{_hcl_str(runtime)}"',
+            f'handler = "{_hcl_str(handler)}"',
         ]
     if resource_type == "aws_db_instance":
+        engine = _cfg_str(cfg, "engine", str(defaults.get("engine", "postgres")))
         return [
             f'identifier = "{slug}"',
-            f'engine = "{cfg.get("engine", defaults.get("engine", "postgres"))}"',
+            f'engine = "{_hcl_str(engine)}"',
             f"allocated_storage = {cfg.get('allocated_storage', DEFAULT_ALLOCATED_STORAGE_GB)}",
         ]
     if resource_type == "aws_elasticache_cluster":
@@ -301,16 +336,18 @@ def _tf_resource_body(resource: dict[str, Any]) -> list[str]:
     if resource_type == "aws_ecs_cluster":
         return [f'name = "{slug}"']
     if resource_type == "aws_eks_cluster":
-        return [f'name = "{slug}"', f'version = "{cfg.get("k8s_version", DEFAULT_K8S_VERSION)}"']
+        k8s_version = _cfg_str(cfg, "k8s_version", DEFAULT_K8S_VERSION)
+        return [f'name = "{slug}"', f'version = "{_hcl_str(k8s_version)}"']
     if resource_type == "aws_vpc":
-        return [f'cidr_block = "{cfg.get("cidr", DEFAULT_CIDR_BLOCK)}"']
+        cidr = _cfg_str(cfg, "cidr", DEFAULT_CIDR_BLOCK)
+        return [f'cidr_block = "{_hcl_str(cidr)}"']
     if resource_type in {"aws_lb", "aws_security_group"}:
         # R7d: VPC via variável (fim do `${aws_vpc.main.id}` fantasma).
         return [f'name = "{slug}"', "description = \"Scaffold Archia\"", "vpc_id = var.vpc_id"]
     if resource_type == "aws_nat_gateway":
         return ['tags = { "managed_by" = "archia-scaffold" }']
     if resource_type in {"aws_ec2_transit_gateway", "aws_iam_role", "aws_kms_key"}:
-        return [f'description = "{label}"']
+        return [f'description = "{_hcl_str(label)}"']
     if resource_type == "aws_wafv2_web_acl":
         return [f'name = "{slug}"', 'default_rule_action = "allow"', "default_capacity = 100"]
     if resource_type == "aws_redshift_cluster":
@@ -489,7 +526,7 @@ def _cdk_resource_lines(resource: dict[str, Any]) -> list[str]:
             "    });",
         ]
     if construct == "Cluster" and resource["type"] == "aws_eks_cluster":
-        version = str(cfg.get("k8s_version", DEFAULT_K8S_VERSION))
+        version = _ts_str(_cfg_str(cfg, "k8s_version", DEFAULT_K8S_VERSION))
         return [
             f'    new {alias}.Cluster(this, "{name}", {{',
             "      vpc,",
@@ -499,10 +536,14 @@ def _cdk_resource_lines(resource: dict[str, Any]) -> list[str]:
     if construct == "Cluster":
         return [f'    new {alias}.Cluster(this, "{name}", {{', "      vpc,", "    });"]
     if construct == "Function":
-        runtime_const = re.sub(
-            r"[^0-9A-Za-z]+", "_", str(cfg.get("runtime", DEFAULT_LAMBDA_RUNTIME)).upper()
-        ).strip("_")
-        handler = str(cfg.get("handler", DEFAULT_LAMBDA_HANDLER))
+        # F5 — runtime: valor do cfg não-vazio; const vazia/inválida → fallback
+        # nomeado (Runtime.PYTHON3_11 = DEFAULT_LAMBDA_RUNTIME "python3.11").
+        raw_runtime = _cfg_str(cfg, "runtime", DEFAULT_LAMBDA_RUNTIME)
+        runtime_const = (
+            re.sub(r"[^0-9A-Za-z]+", "_", raw_runtime.upper()).strip("_")
+            or CDK_DEFAULT_LAMBDA_RUNTIME_CONST
+        )
+        handler = _ts_str(_cfg_str(cfg, "handler", DEFAULT_LAMBDA_HANDLER))
         return [
             f'    new {alias}.Function(this, "{name}", {{',
             f"      runtime: {alias}.Runtime.{runtime_const},",

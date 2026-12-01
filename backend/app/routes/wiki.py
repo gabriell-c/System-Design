@@ -13,6 +13,11 @@ de qualquer trabalho; `rate_limit_X` precede (mesma ordem de threat.py).
 `Literal` do Pydantic responderia 422 em inglês e o app não tem handler
 global de i18n de validação.
 
+S3 (documentado, sem mudança de código): os autores de comentários na
+live doc aparecem apenas como o local-part do e-mail (pré-@, ex.:
+`ana` em `ana@archia.test`); viewers read-only veem esses nomes na
+seção "Comentários abertos" — limitação conhecida e aceita.
+
 Rate limit (R6): `rate_limit_wiki` (60/60s, bucket `wiki:`) para /doc e
 `rate_limit_iac` (30/60s, bucket `iac:`) para /iac — buckets próprios:
 exaurir a wiki não trava resiliência (30/60s no bucket `resilience:`) e

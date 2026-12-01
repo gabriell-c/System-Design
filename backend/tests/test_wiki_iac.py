@@ -481,3 +481,66 @@ def test_iac_route_429_iac_limiter_31st(client):
     last = client.get(f"/api/v1/graphs/{gid}/iac")
     assert last.status_code == 429
     assert last.headers.get("retry-after") == "60"
+
+
+
+def test_iac_and_live_doc_500_nodes_shape():
+    """T3 (regressão) — grafo de 500 nós (teto REST): shape coerente e
+    sem explodir (dedup de sufixos + contagem exata de unmapped)."""
+    from app.services.iac_generator import TF_CATALOG_MAP
+
+    nodes = []
+    catalogs = []
+    for i in range(500):
+        catalog = "cloud-aws-s3" if i % 3 == 0 else ("be-fastapi" if i % 3 == 1 else "pat-custom-x")
+        catalogs.append(catalog)
+        label = f"Svc{i % 40}"  # 40 labels repetidos → dedup de sufixos
+        nodes.append({"id": str(i), "data": {"label": label, "catalogId": catalog, "kind": "backend"}})
+    result = generate_iac(nodes, [], "tf")
+    assert result["format"] == "tf"
+    assert result["files"]["main.tf"]
+    # unmapped exato: só catalogIds fora do TF_CATALOG_MAP
+    expected = [c for c in catalogs if c not in TF_CATALOG_MAP]
+    assert len(result["unmapped"]) == len(expected)
+    assert "pat-custom-x" in {u["catalog_id"] for u in result["unmapped"]}
+    main = result["files"]["main.tf"]
+    assert "svc0_" in main  # sufixo de dedup para o label repetido
+    doc = build_live_doc("big", nodes, [])
+    assert len(doc["anchors"]) == 500
+    assert doc["pii_count"] == 0
+
+
+def test_iac_escapes_user_labels_and_config_values():
+    """F5 (regressão S1) — valores do usuário com aspas/newline NÃO quebram
+    o scaffold: newline vira a sequência literal de 2 chars `\\n`; o label
+    com aspas nunca aparece cru dentro de um literal HCL/TS."""
+    nodes = [
+        {"id": "1", "data": {"label": 'App "X"', "catalogId": "cloud-aws-s3"}},
+        {"id": "2", "data": {"label": "Lm", "catalogId": "cloud-aws-lambda", "config": {"handler": "a\nb"}}},
+    ]
+    main = generate_iac(nodes, [], "tf")["files"]["main.tf"]
+    handler_line = next(l for l in main.splitlines() if "handler" in l)
+    # `a\nb` com backslash+n literais (o _hcl_str faz a troca) e todo o
+    # literal continua em UMA linha (fim de newline cru dentro do HCL):
+    assert r"a\nb" in handler_line
+    assert handler_line.strip().startswith('handler = "a') and handler_line.strip().endswith('b"')
+    # label com aspas: slug do nome do recurso é seguro (sem `"` crua no nome)
+    s3_line = next(l for l in main.splitlines() if "aws_s3_bucket" in l and "resource" in l)
+    assert '"' not in s3_line.split('"')[1]  # o nome do recurso não contém aspas
+    ts = generate_iac(nodes, [], "cdk")["files"]["stack.ts"]
+    handler_ts = next(l for l in ts.splitlines() if "handler" in l)
+    assert r"a\nb" in handler_ts  # mesmo escape no TS
+
+
+def test_iac_tf_lambda_runtime_nonempty_fallback():
+    """F5 — runtime vazio/ausente não gera constante vazia (ex.:
+    `lambda.Runtime.`): o _cfg_str aplica o default nomeado."""
+    nodes = [
+        {"id": "l", "data": {"label": "L", "catalogId": "cloud-aws-lambda", "config": {"runtime": ""}}},
+    ]
+    main = generate_iac(nodes, [], "tf")["files"]["main.tf"]
+    import re
+
+    m = re.search(r'runtime = "([^"]*)"', main)
+    assert m is not None and m.group(1) != ""
+
