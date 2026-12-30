@@ -37,7 +37,7 @@ from app.schemas.graph import (
     ReviewRequest,
 )
 from app.services.ai_settings import get_user_settings, require_llm_consent
-from app.services.ai_usage import check_and_consume_analyze, record_llm_usage
+from app.services.ai_usage import check_and_consume_analyze, record_llm_usage, refund_analyze
 from app.services.heuristic import analyze_graph, compare_analyses
 
 router = APIRouter(prefix="/api/v1")
@@ -336,17 +336,16 @@ def _record_tokens(db: Session, user_id: int, result: AnalysisResult) -> None:
     )
 
 
-def _live_cache_hit(db: Session, payload: AnalyzeRequest) -> AnalysisResult | None:
+def _live_cache_hit(db: Session, payload: AnalyzeRequest, graph: Graph | None) -> AnalysisResult | None:
     """Item 26 — endpoint vivo reusa o cache de fingerprint do grafo
     (mesmo snapshot → resposta SEM LLM e SEM consumo de orçamento).
 
-    Só se aplica quando o request traz persist_id (espelha a expressão de
+    `graph` é o resultado do gate de ownership do persist_id (write=True) —
+    sem permissão de escrita no grafo, o cache alheio NUNCA é lido
+    (IDOR-safe; análise 2026-12-30, item C1). Espelha a expressão de
     fingerprint da rota salva; nfr do payload tem prioridade, igual ao
-    bloco de persistência). Cache hit é devolvido com `cached: True`.
+    bloco de persistência. Cache hit é devolvido com `cached: True`.
     """
-    if not payload.persist_id:
-        return None
-    graph = db.get(Graph, payload.persist_id)
     if graph is None:
         return None
     nfr_json = payload.nfr.model_dump_json() if payload.nfr is not None else (graph.nfr_json or "{}")
@@ -375,9 +374,16 @@ async def analyze_live(
     # O gate fica ANTES do cache (item 26): cache hit não dispensa consentimento.
     user_settings = get_user_settings(db, current_user)
     require_llm_consent(db, current_user, user_settings)
+    # C1 (análise 2026-12-30) — persist_id exige ownership ANTES de qualquer
+    # leitura/escrita: sem permissão de escrita, nem cache alheio é lido.
+    persisted = (
+        get_graph_or_404(db, current_user, payload.persist_id, write=True)
+        if payload.persist_id
+        else None
+    )
     # Item 26 — cache de fingerprint lido ANTES de consumir orçamento/LLM:
     # snapshot idêntico devolve o resultado salvo com `cached: True`, sem LLM.
-    cached = _live_cache_hit(db, payload)
+    cached = _live_cache_hit(db, payload, persisted)
     if cached is not None:
         return cached
     # P1.9c / item 30 — orçamento diário durável em SQLite (429 ao exceder).
@@ -394,21 +400,25 @@ async def analyze_live(
         user=current_user,
     )
     _record_tokens(db, current_user.id, result)
-    if payload.persist_id:
-        graph = db.get(Graph, payload.persist_id)
-        if graph:
-            graph.analysis_json = result.model_dump_json()
-            if payload.context is not None:
-                graph.context_text = payload.context.strip()
-            if payload.nfr is not None:
-                graph.nfr_json = payload.nfr.model_dump_json()
-            # P1.9b — registra a fingerprint do snapshot analisado para o cache.
-            graph.analysis_fingerprint = graph_fingerprint(
-                payload.nodes, payload.edges, graph.nfr_json or "{}"
-            )
-            graph.review_status = "analyzed" if graph.review_status == "draft" else graph.review_status
-            graph.updated_at = datetime.now(UTC)
-            db.commit()
+    if result.agents_done == 0:
+        # M-estorno (análise 2026-12-30): falha TOTAL do provider (nenhum
+        # agente de IA concluiu) não deve queimar cota — a execução só
+        # entregou heurística. Estorna o consumo para o usuário não pagar
+        # por análise que não gerou IA.
+        refund_analyze(db, current_user.id)
+    if persisted is not None:
+        persisted.analysis_json = result.model_dump_json()
+        if payload.context is not None:
+            persisted.context_text = payload.context.strip()
+        if payload.nfr is not None:
+            persisted.nfr_json = payload.nfr.model_dump_json()
+        # P1.9b — registra a fingerprint do snapshot analisado para o cache.
+        persisted.analysis_fingerprint = graph_fingerprint(
+            payload.nodes, payload.edges, persisted.nfr_json or "{}"
+        )
+        persisted.review_status = "analyzed" if persisted.review_status == "draft" else persisted.review_status
+        persisted.updated_at = datetime.now(UTC)
+        db.commit()
     return result
 
 
@@ -455,6 +465,10 @@ async def analyze_saved(
         user=current_user,
     )
     _record_tokens(db, current_user.id, result)
+    if result.agents_done == 0:
+        # M-estorno — falha total do provider não queima cota (mesma regra
+        # de analyze_live; análise 2026-12-30).
+        refund_analyze(db, current_user.id)
     graph.analysis_json = result.model_dump_json()
     graph.analysis_fingerprint = fp
     graph.review_status = "analyzed" if graph.review_status == "draft" else graph.review_status
@@ -467,21 +481,40 @@ async def analyze_saved(
 async def compare(
     payload: CompareRequest,
     request: Request,
+    db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> ComparisonResult:
     rate_limit_analyze(request, current_user.email or str(current_user.id))
+    # H5 (análise 2026-12-30): mesmo tripé do /analyze — consentimento DLP,
+    # orçamento diário e runtime escopado do USUÁRIO (provider/chave dele),
+    # não o de ambiente do operador. O compare não contorna os gates.
+    user_settings = get_user_settings(db, current_user)
+    require_llm_consent(db, current_user, user_settings)
+    for side in (payload.left, payload.right):
+        oversize = analyze_input_error(side.nodes, side.edges, side.context or "")
+        if oversize:
+            raise HTTPException(status_code=413, detail=oversize)
+    # 1 consumo por comparação (2 análises em uma chamada).
+    check_and_consume_analyze(db, current_user.id)
     left = await analyze_architecture(
         payload.left.nodes,
         payload.left.edges,
         context=payload.left.context or "",
         nfr=payload.left.nfr.model_dump() if payload.left.nfr else None,
+        db=db,
+        user=current_user,
     )
     right = await analyze_architecture(
         payload.right.nodes,
         payload.right.edges,
         context=payload.right.context or "",
         nfr=payload.right.nfr.model_dump() if payload.right.nfr else None,
+        db=db,
+        user=current_user,
     )
+    if left.agents_done == 0 and right.agents_done == 0:
+        # M-estorno — falha total do provider nos dois lados não queima cota.
+        refund_analyze(db, current_user.id)
     return ComparisonResult(left=left, right=right, comparison=compare_analyses(left, right))
 
 

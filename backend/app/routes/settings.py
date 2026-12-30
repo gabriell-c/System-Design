@@ -80,11 +80,16 @@ async def test_ai_settings(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> AiSettingsTestResult:
-    """Sonda o provedor configurado; com body (item 9) sonda o RASCUNHO sem salvar."""
+    """Sonda o provedor configurado; com body (item 9) sonda o RASCUNHO sem salvar.
+
+    H7 — o rascunho de base_url passa pela mesma validação da persistência
+    (bloqueio 169.254/16): o endpoint de teste não vira sonda SSRF de
+    serviço interno."""
     row = get_user_settings(db, current_user)
     if payload is None:
         return await _probe(to_runtime(row))
     draft = to_runtime(row)
+    validate_base_url((payload.base_url or draft.base_url).rstrip("/"))
     # Mescla draft sobre as configurações salvas: campos omitidos herdam o
     # valor salvo; api_key fornecida só existe em memória (nunca é persistida).
     draft = RuntimeAiConfig(

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ipaddress
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
@@ -13,7 +15,14 @@ from app.services.secret_crypto import decrypt_secret, encrypt_secret
 
 # Provedores locais (gateway OmniRoute embutido): não exigem consentimento
 # de envio de dados (DLP) — os dados não saem da máquina do usuário.
+# Mantido p/ compatibilidade de leitura; o gate DLP keya na URL (H7).
 LOCAL_AI_PROVIDERS: frozenset[str] = frozenset({"omniroute"})
+
+# H7 (análise 2026-12-30) — rede de metadata de cloud (SSRF clássico):
+# base_url do usuário nunca pode apontar para 169.254.0.0/16.
+_BLOCKED_METADATA_NET = ipaddress.ip_network("169.254.0.0/16")
+# Hosts locais isentos de consentimento DLP (dados não saem da máquina).
+_LOCAL_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 
 # Item 37 — mensagem exata (a UI reage a ela) quando falta o consentimento.
 LLM_CONSENT_REQUIRED_DETAIL = (
@@ -38,6 +47,51 @@ def mask_key(raw: str) -> str:
     if len(value) <= 8:
         return "••••"
     return f"{value[:4]}…{value[-4:]}"
+
+
+def _host_of(url: str) -> str:
+    return (urlparse(url or "").hostname or "").lower()
+
+
+def is_external_provider_url(base_url: str | None) -> bool:
+    """H7 — True quando o runtime envia dados a uma URL EXTERNA (DLP).
+
+    Isento somente quando o host é local (localhost/127.0.0.1/::1) OU é o
+    host do gateway OmniRoute embutido (OMNIROUTE_BASE_URL do ambiente).
+    A decisão keya na URL efetiva, não no nome do provider: provider
+    "omniroute" apontando para URL externa AGORA exige consentimento.
+    """
+    url = (base_url or "").strip()
+    if not url:
+        return False  # vazio → to_runtime usa o do ambiente (local)
+    host = _host_of(url)
+    if host in _LOCAL_HOSTS:
+        return False
+    if host and host == _host_of(env_settings.omniroute_base_url):
+        return False  # gateway embutido do ambiente
+    return True
+
+
+def validate_base_url(url: str) -> None:
+    """H7 — validação da base_url do usuário: scheme http(s) e sem alvo de
+    metadata de cloud (169.254.0.0/16). Loopback/RFC1918 são permitidos
+    (uso local documentado, ex.: Ollama na rede) — mas passam pelo
+    consentimento DLP como URL externa."""
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in ("http", "https"):
+        raise HTTPException(status_code=422, detail="base_url deve usar http ou https")
+    host = parsed.hostname
+    if not host:
+        raise HTTPException(status_code=422, detail="base_url sem host válido")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return  # hostname — permitido; o gate DLP aplica
+    if ip in _BLOCKED_METADATA_NET:
+        raise HTTPException(
+            status_code=422,
+            detail="base_url aponta para rede interna de serviço em cloud (169.254.0.0/16 bloqueada)",
+        )
 
 
 def get_user_settings(db: Session, user: User) -> AiSettings:
@@ -65,7 +119,11 @@ def get_user_settings(db: Session, user: User) -> AiSettings:
 
 
 def update_user_settings(db: Session, user: User, payload: AiSettingsUpdate) -> AiSettings:
-    """Aplica o payload nas configurações do usuário (api_key cifrada em repouso)."""
+    """Aplica o payload nas configurações do usuário (api_key cifrada em repouso).
+
+    H7 — base_url passa por validate_base_url (scheme + bloqueio 169.254/16)
+    antes de persistir."""
+    validate_base_url(payload.base_url or "")
     row = get_user_settings(db, user)
     row.provider = payload.provider
     row.base_url = payload.base_url.rstrip("/")
@@ -117,8 +175,15 @@ def load_runtime(db: Session, user: User | None = None) -> RuntimeAiConfig:
 
 
 def require_llm_consent(db: Session, user: User, settings: AiSettings) -> None:
-    """Item 37 — DLP: provedor externo exige consentimento explícito (senão 403)."""
-    if settings.provider in LOCAL_AI_PROVIDERS:
+    """Item 37 + H7 — DLP keyado na URL efetiva do runtime, não no nome do provider.
+
+    Isento quando a base_url é local (localhost/127.0.0.1) ou o gateway
+    OmniRoute embutido do ambiente. Qualquer URL externa exige consentimento
+    explícito — mesmo com provider "omniroute" (o nome não é a fonte de
+    verdade; a URL é). Sem consentimento → 403.
+    """
+    runtime_base = settings.base_url or env_settings.omniroute_base_url
+    if not is_external_provider_url(runtime_base):
         return
     if settings.llm_data_consent == "true":
         return
